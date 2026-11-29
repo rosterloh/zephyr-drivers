@@ -614,15 +614,22 @@ static int ov3660_init_controls(const struct device *dev)
 	int ret;
 
 	for (size_t i = 0; i < ARRAY_SIZE(bools_and_levels); i++) {
-		ret = video_init_ctrl(bools_and_levels[i].ctrl, dev, bools_and_levels[i].id,
-				      bools_and_levels[i].range);
+		*bools_and_levels[i].ctrl = (struct video_ctrl){
+			.id = bools_and_levels[i].id,
+			.range = bools_and_levels[i].range,
+		};
+		ret = video_register_ctrl(bools_and_levels[i].ctrl, dev);
 		if (ret < 0) {
 			return ret;
 		}
 	}
 
-	return video_init_menu_ctrl(&ctrls->ae, dev, VIDEO_CID_EXPOSURE_AUTO, VIDEO_EXPOSURE_AUTO,
-				    NULL);
+	ctrls->ae = (struct video_ctrl){
+		.id = VIDEO_CID_EXPOSURE_AUTO,
+		.range = {.def = VIDEO_EXPOSURE_AUTO},
+	};
+
+	return video_register_ctrl(&ctrls->ae, dev);
 }
 
 static int ov3660_init(const struct device *dev)

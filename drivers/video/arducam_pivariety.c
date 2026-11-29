@@ -496,13 +496,16 @@ static int piv_init_ctrls(const struct device *dev)
 	if (cfg->link_freq_hz > 0) {
 		data->link_freq_menu[0] = cfg->link_freq_hz;
 
-		ret = video_init_int_menu_ctrl(&data->linkfreq, dev, VIDEO_CID_LINK_FREQ, 0,
-					       data->link_freq_menu,
-					       ARRAY_SIZE(data->link_freq_menu));
+		data->linkfreq = (struct video_ctrl){
+			.id = VIDEO_CID_LINK_FREQ,
+			.flags = VIDEO_CTRL_FLAG_READ_ONLY,
+			.range = {.max = ARRAY_SIZE(data->link_freq_menu) - 1},
+			.int_menu = data->link_freq_menu,
+		};
+		ret = video_register_ctrl(&data->linkfreq, dev);
 		if (ret < 0) {
 			return ret;
 		}
-		data->linkfreq.flags |= VIDEO_CTRL_FLAG_READ_ONLY;
 	}
 
 	for (uint32_t i = 0; i < UINT8_MAX; i++) {
@@ -552,14 +555,15 @@ static int piv_init_ctrls(const struct device *dev)
 				continue;
 			}
 
-			ret = video_init_ctrl(
-				&data->pixelrate, dev, VIDEO_CID_PIXEL_RATE,
-				(struct video_ctrl_range){
-					.min64 = rate, .max64 = rate, .step64 = 1, .def64 = rate});
+			/* PIXEL_RATE is read-only by type */
+			data->pixelrate = (struct video_ctrl){
+				.id = VIDEO_CID_PIXEL_RATE,
+				.range = {.min64 = rate, .max64 = rate, .def64 = rate},
+			};
+			ret = video_register_ctrl(&data->pixelrate, dev);
 			if (ret < 0) {
 				return ret;
 			}
-			data->pixelrate.flags |= VIDEO_CTRL_FLAG_READ_ONLY;
 			LOG_DBG("Module reports pixel rate %u Hz", rate);
 			continue;
 		}
@@ -595,9 +599,11 @@ static int piv_init_ctrls(const struct device *dev)
 			return ret;
 		}
 
-		ret = video_init_ctrl(&data->generic[data->num_generic], dev, id,
-				      (struct video_ctrl_range){
-					      .min = min, .max = max, .step = step, .def = def});
+		data->generic[data->num_generic] = (struct video_ctrl){
+			.id = id,
+			.range = {.min = min, .max = max, .step = step, .def = def},
+		};
+		ret = video_register_ctrl(&data->generic[data->num_generic], dev);
 		if (ret < 0) {
 			return ret;
 		}

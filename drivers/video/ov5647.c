@@ -481,33 +481,41 @@ static int ov5647_init_ctrls(const struct device *dev)
 	struct ov5647_ctrls *ctrls = &drv_data->ctrls;
 	int ret;
 
-	ret = video_init_ctrl(&ctrls->exposure, dev, VIDEO_CID_EXPOSURE,
-			      (struct video_ctrl_range){.min = 0,
-							.max = OV5647_EXPOSURE_MAX,
-							.step = 1,
-							.def = OV5647_EXPOSURE_DEFAULT});
+	ctrls->exposure = (struct video_ctrl){
+		.id = VIDEO_CID_EXPOSURE,
+		.range = {.min = 0, .max = OV5647_EXPOSURE_MAX, .def = OV5647_EXPOSURE_DEFAULT},
+	};
+	ret = video_register_ctrl(&ctrls->exposure, dev);
 	if (ret < 0) {
 		return ret;
 	}
 
-	ret = video_init_ctrl(
-		&ctrls->analogue_gain, dev, VIDEO_CID_ANALOGUE_GAIN,
-		(struct video_ctrl_range){
-			.min = 0, .max = OV5647_GAIN_MAX, .step = 1, .def = OV5647_GAIN_DEFAULT});
+	ctrls->analogue_gain = (struct video_ctrl){
+		.id = VIDEO_CID_ANALOGUE_GAIN,
+		.range = {.min = 0, .max = OV5647_GAIN_MAX, .def = OV5647_GAIN_DEFAULT},
+	};
+	ret = video_register_ctrl(&ctrls->analogue_gain, dev);
 	if (ret < 0) {
 		return ret;
 	}
 
-	ret = video_init_int_menu_ctrl(&ctrls->linkfreq, dev, VIDEO_CID_LINK_FREQ, 0,
-				       ov5647_link_frequency, ARRAY_SIZE(ov5647_link_frequency));
+	ctrls->linkfreq = (struct video_ctrl){
+		.id = VIDEO_CID_LINK_FREQ,
+		.flags = VIDEO_CTRL_FLAG_READ_ONLY,
+		.range = {.max = ARRAY_SIZE(ov5647_link_frequency) - 1},
+		.int_menu = ov5647_link_frequency,
+	};
+	ret = video_register_ctrl(&ctrls->linkfreq, dev);
 	if (ret < 0) {
 		return ret;
 	}
 
-	ctrls->linkfreq.flags |= VIDEO_CTRL_FLAG_READ_ONLY;
+	ctrls->test_pattern = (struct video_ctrl){
+		.id = VIDEO_CID_TEST_PATTERN,
+		.menu = ov5647_test_pattern_menu,
+	};
 
-	return video_init_menu_ctrl(&ctrls->test_pattern, dev, VIDEO_CID_TEST_PATTERN, 0,
-				    ov5647_test_pattern_menu);
+	return video_register_ctrl(&ctrls->test_pattern, dev);
 }
 
 static int ov5647_init(const struct device *dev)
@@ -577,7 +585,7 @@ static int ov5647_init(const struct device *dev)
 	 * Take manual control of exposure and gain, and apply the defaults.
 	 *
 	 * Zephyr has no image-processing agent: nothing here runs an auto-
-	 * exposure loop the way ESP-IDF's esp_ipa does, and video_init_ctrl()
+	 * exposure loop the way ESP-IDF's esp_ipa does, and video_register_ctrl()
 	 * only registers a default, it never writes one to the sensor. Left
 	 * alone the OV5647 comes up with a very short integration time - frames
 	 * arrive complete but peak around 10/255, which reads as a dead sensor
