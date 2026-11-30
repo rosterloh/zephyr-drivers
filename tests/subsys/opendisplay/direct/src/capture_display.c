@@ -84,11 +84,15 @@ static int cap_blanking_off(const struct device *dev)
 
 static void cap_get_capabilities(const struct device *dev, struct display_capabilities *caps)
 {
+	/* Zero-terminated; must outlive the call. */
+	static pixel_format_t formats[2];
+
 	ARG_UNUSED(dev);
+	formats[0] = capture.fmt;
 	memset(caps, 0, sizeof(*caps));
 	caps->x_resolution = CAP_W;
 	caps->y_resolution = CAP_H;
-	caps->supported_pixel_formats = capture.fmt;
+	caps->supported_pixel_formats = formats;
 	caps->current_pixel_format = capture.fmt;
 	caps->screen_info = capture.screen_info;
 }
