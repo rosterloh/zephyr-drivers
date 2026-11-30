@@ -199,7 +199,7 @@ static void abort_transfer(void)
 static int start(const struct od_transport *tp)
 {
 	struct display_capabilities *caps = &dw.caps;
-	enum display_pixel_format fmt;
+	pixel_format_t fmt;
 	uint8_t bits;
 
 	abort_transfer();

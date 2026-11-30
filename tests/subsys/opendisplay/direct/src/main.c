@@ -97,7 +97,7 @@ static void check_canvas(void)
 	zassert_equal(refreshed_err, 0);
 }
 
-static void run(enum display_pixel_format fmt, uint32_t info, size_t chunk)
+static void run(pixel_format_t fmt, uint32_t info, size_t chunk)
 {
 	capture.fmt = fmt;
 	capture.screen_info = info;

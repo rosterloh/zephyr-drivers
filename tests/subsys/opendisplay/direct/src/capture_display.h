@@ -13,7 +13,7 @@
 
 struct capture_state {
 	/* Set by the test. */
-	enum display_pixel_format fmt;
+	pixel_format_t fmt;
 	uint32_t screen_info;
 	int blanking_off_ret;
 	/* Recorded. */
