@@ -429,8 +429,9 @@ static inline bool icl57_frame_plausible(int32_t trusted, int32_t target, bool h
  * read would look identical once. A reset leaves a drive at rest in a new frame,
  * so the next sample decides: still within slack of the suspect is LOST, back
  * on the trusted track was a bad read, and unreachable but not at rest at the
- * suspect is RUNAWAY: the drive is moving where it was not sent. The caller must
- * not adopt a SUSPECT sample as its new baseline.
+ * suspect, or with the drive reporting itself running (`running`, 0x1003 bit2),
+ * is RUNAWAY: the drive is moving where it was not sent. The caller must not
+ * adopt a SUSPECT sample as its new baseline.
  *
  * It cannot see a reset whose ~0 falls inside the plausible band, i.e. a drive
  * within a quarter rev of 0 or moving across it. The mapped-poll sentinel has
@@ -450,7 +451,7 @@ struct icl57_frame_watch {
 
 static inline enum icl57_frame icl57_frame_check(struct icl57_frame_watch *w, int32_t trusted,
 						 int32_t target, bool have_target, int32_t now,
-						 uint32_t counts_per_rev)
+						 bool running, uint32_t counts_per_rev)
 {
 	if (icl57_frame_plausible(trusted, target, have_target, now, counts_per_rev)) {
 		w->pending = false;
@@ -458,10 +459,10 @@ static inline enum icl57_frame icl57_frame_check(struct icl57_frame_watch *w, in
 	}
 	if (w->pending) {
 		w->pending = false;
-		/* At rest at the suspect is a new frame; still moving is a drive running
-		 * where it was not sent, which a SUSPECT would hide for as long as it
-		 * kept moving. */
-		return icl57_frame_plausible(w->pulses, 0, false, now, counts_per_rev)
+		/* At rest at the suspect is a new frame. Still moving, by the drive's
+		 * own report or by distance, is a drive running where it was not sent:
+		 * a quarter rev per poll alone misses a slow axis. */
+		return !running && icl57_frame_plausible(w->pulses, 0, false, now, counts_per_rev)
 			       ? ICL57_FRAME_LOST
 			       : ICL57_FRAME_RUNAWAY;
 	}
