@@ -1042,8 +1042,11 @@ int icl57_read_feedback(const struct device *dev, struct actuator_feedback *out)
 	bool suspect = false;
 
 	if (actuator_is_referenced(dev) && d->have_fb) {
+		bool running = have_state && (state & ICL57_MOTION_RUNNING) != 0U;
+
 		switch (icl57_frame_check(&d->frame_watch, d->fb_pulses, d->last_pulses,
-					  d->have_last, pos, (uint32_t)cfg->counts_per_rev)) {
+					  d->have_last, pos, running,
+					  (uint32_t)cfg->counts_per_rev)) {
 		case ICL57_FRAME_SUSPECT:
 			if (frame_lost) {
 				LOG_ERR("motor %u: and its position jumped %d -> %d, as a reset "

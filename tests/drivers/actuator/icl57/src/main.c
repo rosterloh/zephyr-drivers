@@ -418,48 +418,68 @@ static void icl57_profile_checks(void)
 	CHECK(!icl57_frame_plausible(-9985, -22435, true, -24936, CPR));
 
 	/* Ordinary motion is never suspect. */
-	CHECK(icl57_frame_check(&w, -147404, -22488, true, -139154, CPR) == ICL57_FRAME_OK);
+	CHECK(icl57_frame_check(&w, -147404, -22488, true, -139154, false, CPR) == ICL57_FRAME_OK);
 
 	/* The case the time-based check missed: an axis parked 25 mm down (-63700), at
 	 * rest, the drive power-cycles for 5 s, and comes back reading ~0. Suspect,
 	 * then confirmed by a second sample still near 0. */
-	CHECK(icl57_frame_check(&w, -63700, -63700, true, -3, CPR) == ICL57_FRAME_SUSPECT);
-	CHECK(icl57_frame_check(&w, -63700, -63700, true, 2, CPR) == ICL57_FRAME_LOST);
+	CHECK(icl57_frame_check(&w, -63700, -63700, true, -3, false, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -63700, -63700, true, 2, false, CPR) == ICL57_FRAME_LOST);
 	CHECK(!w.pending);
 
 	/* A reset at the home park (-9985) is now seen too: 9985 > 2500. */
 	w = (struct icl57_frame_watch){0};
-	CHECK(icl57_frame_check(&w, -9985, 0, false, 0, CPR) == ICL57_FRAME_SUSPECT);
-	CHECK(icl57_frame_check(&w, -9985, 0, false, 1, CPR) == ICL57_FRAME_LOST);
+	CHECK(icl57_frame_check(&w, -9985, 0, false, 0, false, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -9985, 0, false, 1, false, CPR) == ICL57_FRAME_LOST);
 
 	/* A mispaired read is a one-off: the next sample is back on the trusted
 	 * track, so nothing is lost and the suspect is forgotten. */
 	w = (struct icl57_frame_watch){0};
-	CHECK(icl57_frame_check(&w, -147404, -147404, true, 7, CPR) == ICL57_FRAME_SUSPECT);
-	CHECK(icl57_frame_check(&w, -147404, -147404, true, -147400, CPR) == ICL57_FRAME_OK);
+	CHECK(icl57_frame_check(&w, -147404, -147404, true, 7, false, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -147404, -147404, true, -147400, false, CPR) == ICL57_FRAME_OK);
 	CHECK(!w.pending);
 
 	/* A second unreachable sample that is not at rest at the first: the axis is
 	 * still moving where it was not sent. Two different garbage reads in a row
 	 * look the same, and are stopped too: a false runaway costs a re-home, a
 	 * missed one an axis running unwatched. */
-	CHECK(icl57_frame_check(&w, -147404, -147404, true, 7, CPR) == ICL57_FRAME_SUSPECT);
-	CHECK(icl57_frame_check(&w, -147404, -147404, true, 400000, CPR) == ICL57_FRAME_RUNAWAY);
+	CHECK(icl57_frame_check(&w, -147404, -147404, true, 7, false, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -147404, -147404, true, 400000, false, CPR) ==
+	      ICL57_FRAME_RUNAWAY);
 	CHECK(!w.pending);
 
 	/* A run-on past a held target, ~3270 pulses per poll: RUNAWAY on its second
 	 * sample, not SUSPECT for as long as it keeps moving. */
 	w = (struct icl57_frame_watch){0};
-	CHECK(icl57_frame_check(&w, -811535, -811535, true, -815402, CPR) == ICL57_FRAME_SUSPECT);
-	CHECK(icl57_frame_check(&w, -811535, -811535, true, -818672, CPR) == ICL57_FRAME_RUNAWAY);
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -815402, false, CPR) ==
+	      ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -818672, false, CPR) ==
+	      ICL57_FRAME_RUNAWAY);
 	/* The same run-on found only once it has stopped: LOST. */
 	w = (struct icl57_frame_watch){0};
-	CHECK(icl57_frame_check(&w, -811535, -811535, true, -1749300, CPR) == ICL57_FRAME_SUSPECT);
-	CHECK(icl57_frame_check(&w, -811535, -811535, true, -1749310, CPR) == ICL57_FRAME_LOST);
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -1749300, false, CPR) ==
+	      ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -1749310, false, CPR) ==
+	      ICL57_FRAME_LOST);
 	/* One mispaired read still recovers. */
 	w = (struct icl57_frame_watch){0};
-	CHECK(icl57_frame_check(&w, -811535, -811535, true, 4, CPR) == ICL57_FRAME_SUSPECT);
-	CHECK(icl57_frame_check(&w, -811535, -811535, true, -811530, CPR) == ICL57_FRAME_OK);
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, 4, false, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -811530, false, CPR) == ICL57_FRAME_OK);
+
+	/* A slow run-on: a 70 mm/rev belt at 70 rpm moves ~860 pulses per poll,
+	 * under the quarter rev, so distance alone called it LOST and nothing
+	 * stopped it. The drive reports itself running: RUNAWAY on the second. */
+	w = (struct icl57_frame_watch){0};
+	CHECK(icl57_frame_check(&w, 92857, 92857, true, 89857, true, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, 92857, 92857, true, 88997, true, CPR) == ICL57_FRAME_RUNAWAY);
+	/* The same samples with the drive at rest: a new frame, LOST. */
+	w = (struct icl57_frame_watch){0};
+	CHECK(icl57_frame_check(&w, 92857, 92857, true, 89857, false, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, 92857, 92857, true, 88997, false, CPR) == ICL57_FRAME_LOST);
+	/* Running never skips the confirming read: one mispaired read recovers. */
+	w = (struct icl57_frame_watch){0};
+	CHECK(icl57_frame_check(&w, 92857, 92857, true, 7, true, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, 92857, 92857, true, 92850, true, CPR) == ICL57_FRAME_OK);
 
 	/* A confirmed jump is a reset only when it lands near 0. */
 	CHECK(icl57_frame_jump_is_reset(-3, CPR));
