@@ -439,10 +439,35 @@ static void icl57_profile_checks(void)
 	CHECK(icl57_frame_check(&w, -147404, -147404, true, -147400, CPR) == ICL57_FRAME_OK);
 	CHECK(!w.pending);
 
-	/* Two different garbage reads in a row do not agree, so neither confirms. */
+	/* A second unreachable sample that is not at rest at the first: the axis is
+	 * still moving where it was not sent. Two different garbage reads in a row
+	 * look the same, and are stopped too: a false runaway costs a re-home, a
+	 * missed one an axis running unwatched. */
 	CHECK(icl57_frame_check(&w, -147404, -147404, true, 7, CPR) == ICL57_FRAME_SUSPECT);
-	CHECK(icl57_frame_check(&w, -147404, -147404, true, 400000, CPR) == ICL57_FRAME_SUSPECT);
-	CHECK(w.pending && w.pulses == 400000);
+	CHECK(icl57_frame_check(&w, -147404, -147404, true, 400000, CPR) == ICL57_FRAME_RUNAWAY);
+	CHECK(!w.pending);
+
+	/* A run-on past a held target, ~3270 pulses per poll: RUNAWAY on its second
+	 * sample, not SUSPECT for as long as it keeps moving. */
+	w = (struct icl57_frame_watch){0};
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -815402, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -818672, CPR) == ICL57_FRAME_RUNAWAY);
+	/* The same run-on found only once it has stopped: LOST. */
+	w = (struct icl57_frame_watch){0};
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -1749300, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -1749310, CPR) == ICL57_FRAME_LOST);
+	/* One mispaired read still recovers. */
+	w = (struct icl57_frame_watch){0};
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, 4, CPR) == ICL57_FRAME_SUSPECT);
+	CHECK(icl57_frame_check(&w, -811535, -811535, true, -811530, CPR) == ICL57_FRAME_OK);
+
+	/* A confirmed jump is a reset only when it lands near 0. */
+	CHECK(icl57_frame_jump_is_reset(-3, CPR));
+	CHECK(icl57_frame_jump_is_reset(2500, CPR));
+	CHECK(icl57_frame_jump_is_reset(-2500, CPR));
+	CHECK(!icl57_frame_jump_is_reset(2501, CPR));
+	CHECK(!icl57_frame_jump_is_reset(-1749300, CPR));
+	CHECK(!icl57_frame_jump_is_reset(INT32_MIN, CPR));
 
 	/* A drive idle short of its target dropped the trigger: send it again. A
 	 * measured miss: stopped at 33.74 rad against a final setpoint of 37.416. */
@@ -455,6 +480,39 @@ static void icl57_profile_checks(void)
 	CHECK(!icl57_needs_retrigger(false, 59540, 59550, 200, PERIOD));
 	CHECK(icl57_needs_retrigger(false, 59539, 59550, 200, PERIOD));
 	CHECK(icl57_needs_retrigger(false, INT32_MIN, INT32_MAX, 200, PERIOD));
+
+	/* A retarget mid-move: the drive ignores a PR0 trigger while a path runs,
+	 * so anything but idle is stopped first, unless the target is the one the
+	 * running move already has. */
+	CHECK(icl57_retarget_decide(ICL57_PR_IDLE, 59550, 0, false) == ICL57_RETARGET_WRITE);
+	CHECK(icl57_retarget_decide(ICL57_PR_IDLE, 59550, 59550, true) == ICL57_RETARGET_WRITE);
+	CHECK(icl57_retarget_decide(ICL57_PR_RUNNING, 59550, 59550, true) == ICL57_RETARGET_KEEP);
+	CHECK(icl57_retarget_decide(ICL57_PR_RUNNING, 59560, 59550, true) == ICL57_RETARGET_KEEP);
+	CHECK(icl57_retarget_decide(ICL57_PR_RUNNING, 59540, 59550, true) == ICL57_RETARGET_KEEP);
+	CHECK(icl57_retarget_decide(ICL57_PR_RUNNING, 59561, 59550, true) == ICL57_RETARGET_STOP);
+	CHECK(icl57_retarget_decide(ICL57_PR_RUNNING, 0, 59550, true) == ICL57_RETARGET_STOP);
+	CHECK(icl57_retarget_decide(ICL57_PR_RUNNING, 59550, 0, false) == ICL57_RETARGET_STOP);
+	CHECK(icl57_retarget_decide(ICL57_PR_RUNNING, INT32_MIN, INT32_MAX, true) ==
+	      ICL57_RETARGET_STOP);
+	/* Written but not yet acted on, or settling: the same rule. */
+	CHECK(icl57_retarget_decide(ICL57_PR_PENDING, 59550, 59550, true) == ICL57_RETARGET_KEEP);
+	CHECK(icl57_retarget_decide(ICL57_PR_POSITIONING, 59550, 59550, true) ==
+	      ICL57_RETARGET_KEEP);
+	CHECK(icl57_retarget_decide(ICL57_PR_POSITIONING, 1000, 59550, true) ==
+	      ICL57_RETARGET_STOP);
+	/* A following error or an unreadable state is never trusted to be on target. */
+	CHECK(icl57_retarget_decide(ICL57_PR_FOLLOW_ERR, 59550, 59550, true) ==
+	      ICL57_RETARGET_STOP);
+	CHECK(icl57_retarget_decide(ICL57_PR_UNKNOWN, 59550, 59550, true) == ICL57_RETARGET_STOP);
+
+	/* The idle wait: 5 x Pr8.23, at least 250 ms, at most 500 ms. */
+	CHECK(icl57_stop_wait_ms(50) == 250U);
+	CHECK(icl57_stop_wait_ms(60) == 300U);
+	CHECK(icl57_stop_wait_ms(100) == 500U);
+	CHECK(icl57_stop_wait_ms(101) == 500U);
+	CHECK(icl57_stop_wait_ms(65535) == 500U);
+	CHECK(icl57_stop_wait_ms(0) == 250U);
+	CHECK(icl57_stop_wait_ms(-1) == 250U);
 
 	/* A group write goes ahead only while every member is energised and
 	 * referenced, re-checked before each write: a member stopped after the

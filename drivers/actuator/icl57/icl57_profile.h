@@ -119,8 +119,8 @@ static inline uint32_t icl57_homing_timeout_ms(uint32_t bound_pulses, uint32_t c
  * only from the previous target when one does not.
  *
  * Differencing against the previous target alone is what made an interrupted
- * move crawl. PR0's INS bit lets a new setpoint abandon a move still in flight,
- * so the previous target is a position the axis never reached: re-commanding
+ * move crawl. A retarget stops the move in flight (icl57_retarget_decide()), so
+ * the previous target is a position the axis never reached: re-commanding
  * (almost) the same target yields a delta of ~0, which sizes at the 1 rpm floor
  * below, and the drive then creeps the WHOLE remaining distance at 1 rpm. On the
  * bench that read as "the axis has stopped accepting commands" — with no fault,
@@ -428,8 +428,9 @@ static inline bool icl57_frame_plausible(int32_t trusted, int32_t target, bool h
  * been seen returning another transaction's payload, and a mispaired position
  * read would look identical once. A reset leaves a drive at rest in a new frame,
  * so the next sample decides: still within slack of the suspect is LOST, back
- * on the trusted track was a bad read. The caller must not adopt a SUSPECT
- * sample as its new baseline.
+ * on the trusted track was a bad read, and unreachable but not at rest at the
+ * suspect is RUNAWAY: the drive is moving where it was not sent. The caller must
+ * not adopt a SUSPECT sample as its new baseline.
  *
  * It cannot see a reset whose ~0 falls inside the plausible band, i.e. a drive
  * within a quarter rev of 0 or moving across it. The mapped-poll sentinel has
@@ -439,6 +440,7 @@ enum icl57_frame {
 	ICL57_FRAME_OK,
 	ICL57_FRAME_SUSPECT,
 	ICL57_FRAME_LOST,
+	ICL57_FRAME_RUNAWAY,
 };
 
 struct icl57_frame_watch {
@@ -454,12 +456,26 @@ static inline enum icl57_frame icl57_frame_check(struct icl57_frame_watch *w, in
 		w->pending = false;
 		return ICL57_FRAME_OK;
 	}
-	if (w->pending && icl57_frame_plausible(w->pulses, 0, false, now, counts_per_rev)) {
+	if (w->pending) {
 		w->pending = false;
-		return ICL57_FRAME_LOST;
+		/* At rest at the suspect is a new frame; still moving is a drive running
+		 * where it was not sent, which a SUSPECT would hide for as long as it
+		 * kept moving. */
+		return icl57_frame_plausible(w->pulses, 0, false, now, counts_per_rev)
+			       ? ICL57_FRAME_LOST
+			       : ICL57_FRAME_RUNAWAY;
 	}
 	*w = (struct icl57_frame_watch){.pulses = now, .pending = true};
 	return ICL57_FRAME_SUSPECT;
+}
+
+/* A confirmed jump that lands within a quarter rev of 0 is the reset signature;
+ * anywhere else it is a drive that moved, not one that restarted. */
+static inline bool icl57_frame_jump_is_reset(int32_t now, uint32_t counts_per_rev)
+{
+	int64_t n = now;
+
+	return (n < 0 ? -n : n) <= (int64_t)(counts_per_rev / 4U);
 }
 
 /* How far the drive's command position may sit from the target and still count
@@ -488,6 +504,54 @@ static inline bool icl57_needs_retrigger(bool running, int32_t cmd_pulses, int32
 	int64_t diff = (int64_t)target - (int64_t)cmd_pulses;
 
 	return (diff < 0 ? -diff : diff) > ICL57_RETRIGGER_TOL_PULSES;
+}
+
+/*
+ * What a position setpoint must do, given what Pr8.02 reads now.
+ *
+ * The drive ignores a PR0 trigger while a path runs (0x010P): the block is
+ * stored and not executed, whether the target is ahead of the carriage or
+ * behind it, and the INS bit makes no difference. So a new target for a drive
+ * that is not idle is a quick stop first. A target within
+ * ICL57_RETRIGGER_TOL_PULSES of the running move's own needs nothing, which is
+ * safe only because `last` is now always the running move's target. Settling
+ * (0x0200) counts as running until a trigger there is shown to be accepted;
+ * that costs only an unneeded stop at the end of a move. A following error or
+ * an unreadable state is never trusted to be on target.
+ */
+enum icl57_retarget {
+	ICL57_RETARGET_WRITE, /* idle: write it */
+	ICL57_RETARGET_KEEP,  /* the running move already has this target */
+	ICL57_RETARGET_STOP,  /* quick-stop, wait for idle, then write */
+};
+
+static inline enum icl57_retarget icl57_retarget_decide(enum icl57_pr_status st, int32_t target,
+							int32_t last, bool have_last)
+{
+	if (st == ICL57_PR_IDLE) {
+		return ICL57_RETARGET_WRITE;
+	}
+
+	int64_t diff = (int64_t)target - (int64_t)last;
+	bool same = have_last && (diff < 0 ? -diff : diff) <= ICL57_RETRIGGER_TOL_PULSES;
+	bool on_path =
+		st == ICL57_PR_RUNNING || st == ICL57_PR_PENDING || st == ICL57_PR_POSITIONING;
+
+	return same && on_path ? ICL57_RETARGET_KEEP : ICL57_RETARGET_STOP;
+}
+
+/*
+ * How long a stopped drive gets to report idle, from Pr8.23 (the quick-stop
+ * ramp, ms): five ramps, at least 250 ms, at most 500 ms. The wait holds the
+ * bus, so no motor on it is polled meanwhile; the cap bounds that gap, and a
+ * drive slower than that fails the setpoint, which stops the axis. A value the
+ * drive did not give (negative) gets the floor.
+ */
+static inline uint32_t icl57_stop_wait_ms(int32_t quick_stop_ms)
+{
+	int64_t ms = quick_stop_ms < 0 ? 0 : (int64_t)quick_stop_ms * 5;
+
+	return ms < 250 ? 250U : ms > 500 ? 500U : (uint32_t)ms;
 }
 
 /*
