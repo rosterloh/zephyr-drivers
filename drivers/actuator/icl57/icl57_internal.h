@@ -67,6 +67,8 @@ struct shell;
 #define ICL57_FB_FRESH_PERIODS 3
 /* Re-sends of a dropped target per accepted setpoint; see icl57_needs_retrigger(). */
 #define ICL57_RETRIGGER_MAX    3
+/* Pr8.02 read interval while a quick-stopped drive is waited on to go idle. */
+#define ICL57_STOP_POLL_MS     10
 
 /* Holding-register map (see iCL-RS user manual section 4). 32-bit values live
  * in a high/low register pair; feedback reads take the high register first. */
@@ -397,13 +399,11 @@ struct shell;
 
 #define ICL57_PR_MODE_ABS_POS 0x0001 /* Pr9.00: bit0-3=1 position, bit6=0 abs */
 /*
- * Pr9.00 bit4 (INS). Without it a trigger arriving while PR0 is still running is
- * not honoured -- the drive finishes the in-flight move first, so a new setpoint
- * lands late and, on a streamed trajectory that falls behind its command period,
- * the axis tracks a queue of stale targets. With it the drive abandons the
- * running path and takes the new one, carrying the current speed across (manual
- * S5.4.3 "Interrupt function"). Every setpoint is an absolute target, so the
- * abandoned move has no residual value: overriding is always what we want.
+ * Pr9.00 bit4 (INS). The manual (S5.4.3 "Interrupt function") says it lets a
+ * trigger abandon a running path. Measured on the bench drives it does not: a
+ * PR0 trigger while path 0 runs is stored and ignored with or without it, so
+ * the setpoint path quick-stops a running drive before retargeting it (see
+ * icl57_retarget_decide()). Kept because it costs nothing.
  */
 #define ICL57_PR_MODE_INS     0x0010
 #define ICL57_PR_TRIGGER      0x0010 /* Pr9.07 -> Pr8.02: run PR0 immediately */
@@ -430,6 +430,12 @@ struct shell;
  * rack their shared load on every paired move.
  */
 #define ICL57_FAULT_FRAME_LOST ACTUATOR_FAULT_DRIVER(3)
+
+/*
+ * The drive kept moving outside the range between its last trusted position and
+ * its target (ICL57_FRAME_RUNAWAY): it was quick-stopped and its datum voided.
+ */
+#define ICL57_FAULT_UNCOMMANDED ACTUATOR_FAULT_DRIVER(4)
 
 /*
  * 0x2203 carries no fault information on the bench drives: it reads a constant
@@ -475,6 +481,9 @@ struct icl57_data {
 	 * it (icl57_needs_retrigger). Refilled by each accepted setpoint, zeroed
 	 * once the drive is seen to have taken it and by every stop. */
 	uint8_t retriggers_left;
+	/* How long a quick-stopped drive gets to report idle before a retarget
+	 * fails: icl57_stop_wait_ms() of Pr8.23, read at enable. */
+	uint32_t stop_wait_ms;
 	uint32_t cmd_uptime_ms; /* when PR0 was last triggered */
 	bool fb_running;        /* 0x1003 RUNNING at the last poll that read it */
 	bool have_fb_state;

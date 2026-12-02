@@ -464,6 +464,19 @@ static int icl57_enable(const struct device *dev)
 		icl57_map_setup(dev);
 	}
 
+	/* Pr8.23, the quick-stop ramp, sizes how long a retarget waits for idle.
+	 * Qty 2 from Pr8.22 and un-swapped, like every PR-block read; the
+	 * devicetree value stands in when the drive does not answer. */
+	uint16_t ramps[2] = {0};
+	int32_t quick_stop_ms = cfg->quick_stop_ms;
+
+	if (icl57_mb_read_regs(d->iface, cfg->slave_id, ICL57_REG_LIMIT_STOP_MS, ramps, 2) == 0) {
+		quick_stop_ms = ramps[icl57_pr_block_index(1)];
+	}
+	d->stop_wait_ms = icl57_stop_wait_ms(quick_stop_ms);
+	LOG_DBG("motor %u: Pr8.23 %d ms, retarget idle wait %u ms", cfg->slave_id, quick_stop_ms,
+		d->stop_wait_ms);
+
 	/* From enable, not from the first homing run: icl57_read_feedback() is the
 	 * only path that turns a drive fault into an actuator fault, and an un-homed
 	 * axis may be moved from the shell. The poller stays out of a homing search
@@ -626,7 +639,82 @@ static int icl57_clear_fault(const struct device *dev)
 	return 0;
 }
 
-static int icl57_set_setpoint_locked(const struct device *dev, enum actuator_mode mode, float value)
+/* Pr8.02 now, as the drive reports it. Qty 2 and un-swapped like every PR-block
+ * read. */
+static int icl57_read_pr_status(const struct device *dev, enum icl57_pr_status *st)
+{
+	const struct icl57_config *cfg = dev->config;
+	struct icl57_data *d = dev->data;
+	uint16_t pr[2] = {0};
+	unsigned int path;
+
+	if (icl57_mb_read_regs(d->iface, cfg->slave_id, ICL57_REG_TRIGGER, pr, 2) < 0) {
+		return -EIO;
+	}
+	*st = icl57_pr_status_decode(pr[icl57_pr_block_index(0)], &path);
+	return 0;
+}
+
+/*
+ * Decide a retarget for one motor and, when it needs one, issue its quick stop
+ * (icl57_retarget_decide()). Bus lock held. An unreadable Pr8.02 counts as
+ * running: a needless stop of an idle drive costs one wait, a missed one is a
+ * setpoint acknowledged and never carried out.
+ */
+static int icl57_retarget_begin(const struct device *dev, int32_t pulses, enum icl57_retarget *out)
+{
+	const struct icl57_config *cfg = dev->config;
+	struct icl57_data *d = dev->data;
+	enum icl57_pr_status st = ICL57_PR_UNKNOWN;
+
+	(void)icl57_read_pr_status(dev, &st);
+	*out = icl57_retarget_decide(st, pulses, d->last_pulses, d->have_last);
+	if (*out != ICL57_RETARGET_STOP) {
+		return 0;
+	}
+	d->retriggers_left = 0;
+	LOG_DBG("motor %u: not idle (Pr8.02 state %d); quick stop before %d", cfg->slave_id, st,
+		pulses);
+	if (icl57_mb_write_reg(d->iface, cfg->slave_id, ICL57_REG_TRIGGER, ICL57_TRIG_ESTOP) < 0) {
+		return -EIO;
+	}
+	return 0;
+}
+
+/*
+ * Wait for a quick-stopped drive to report idle, then re-read where it stopped.
+ * Bus lock held throughout, so no poll's re-trigger or other writer lands
+ * between the stop and the write. The re-read is the trusted position the next
+ * poll is checked against: the axis decelerated past the last polled sample, and
+ * a new target behind it would otherwise make that overshoot look unreachable.
+ */
+static int icl57_wait_idle(const struct device *dev)
+{
+	const struct icl57_config *cfg = dev->config;
+	struct icl57_data *d = dev->data;
+	uint32_t start = k_uptime_get_32();
+	enum icl57_pr_status st;
+	int32_t pulses;
+
+	do {
+		k_msleep(ICL57_STOP_POLL_MS);
+		if (icl57_read_pr_status(dev, &st) == 0 && st == ICL57_PR_IDLE) {
+			if (icl57_read_pulses(dev, &pulses) == 0) {
+				d->frame_watch.pending = false;
+			}
+			return 0;
+		}
+	} while (k_uptime_get_32() - start < d->stop_wait_ms);
+
+	LOG_ERR("motor %u: not idle %u ms after a quick stop; setpoint refused", cfg->slave_id,
+		d->stop_wait_ms);
+	return -ETIMEDOUT;
+}
+
+/* A position setpoint in drive-frame command pulses: refusals, conversion and
+ * the clamp warning. No bus traffic. */
+static int icl57_setpoint_pulses(const struct device *dev, enum actuator_mode mode, float value,
+				 int32_t *pulses_out)
 {
 	const struct icl57_config *cfg = dev->config;
 	struct icl57_data *d = dev->data;
@@ -659,6 +747,16 @@ static int icl57_set_setpoint_locked(const struct device *dev, enum actuator_mod
 			LOG_INF("motor %u setpoint back within limits", cfg->slave_id);
 		}
 	}
+	*pulses_out = pulses;
+	return 0;
+}
+
+/* Write a PR0 target to a drive known to be idle, or to have just been seen
+ * running the same target. Bus lock held. */
+static int icl57_setpoint_write(const struct device *dev, float value, int32_t pulses)
+{
+	const struct icl57_config *cfg = dev->config;
+	struct icl57_data *d = dev->data;
 
 	/*
 	 * A setpoint issued with the home-end limit asserted goes nowhere, and the
@@ -764,6 +862,40 @@ static int icl57_set_setpoint_locked(const struct device *dev, enum actuator_mod
 	return 0;
 }
 
+static int icl57_set_setpoint_locked(const struct device *dev, enum actuator_mode mode, float value)
+{
+	enum icl57_retarget act = ICL57_RETARGET_WRITE;
+	int32_t pulses;
+	int rc = icl57_setpoint_pulses(dev, mode, value, &pulses);
+
+	if (rc == 0) {
+		rc = icl57_retarget_begin(dev, pulses, &act);
+	}
+	if (rc == 0 && act == ICL57_RETARGET_STOP) {
+		rc = icl57_wait_idle(dev);
+	}
+	if (rc != 0 || act == ICL57_RETARGET_KEEP) {
+		return rc;
+	}
+	return icl57_setpoint_write(dev, value, pulses);
+}
+
+/* A fresh look at every member of a group: its state and whether it may take an
+ * absolute setpoint. */
+static void icl57_group_snapshot(const struct device *const *devs, size_t n,
+				 enum actuator_state *seen, bool *live, bool *referenced)
+{
+	for (size_t k = 0; k < n; k++) {
+		struct actuator_common_data *cd = devs[k]->data;
+		k_spinlock_key_t key = k_spin_lock(&cd->lock);
+
+		seen[k] = cd->state;
+		referenced[k] = cd->referenced || !(cd->caps & ACTUATOR_CAP_NEEDS_REFERENCE);
+		k_spin_unlock(&cd->lock, key);
+		live[k] = seen[k] == ACTUATOR_STATE_READY || seen[k] == ACTUATOR_STATE_ACTIVE;
+	}
+}
+
 /* Under the bus lock (recursive, so a caller already holding it is fine) so the
  * poller's re-trigger can never send an older target after this one. */
 /*
@@ -771,7 +903,9 @@ static int icl57_set_setpoint_locked(const struct device *dev, enum actuator_mod
  * subsystem's per-motor loop: the bus held across every write, so a feedback
  * poll cannot land between them (it once put a Z pair's writes ~130 ms apart),
  * and a fresh look at EVERY member before each write, so a member stopped
- * after the first write keeps the rest from being sent.
+ * after the first write keeps the rest from being sent. A member running a move
+ * to another target is quick-stopped first, every stop before any wait
+ * (icl57_retarget_decide()).
  */
 static int icl57_group_set_setpoints(const struct device *const *devs, size_t n,
 				     enum actuator_mode mode, const float *values)
@@ -779,6 +913,8 @@ static int icl57_group_set_setpoints(const struct device *const *devs, size_t n,
 	enum actuator_state seen[ICL57_MOTOR_COUNT];
 	bool live[ICL57_MOTOR_COUNT];
 	bool referenced[ICL57_MOTOR_COUNT];
+	int32_t pulses[ICL57_MOTOR_COUNT];
+	enum icl57_retarget act[ICL57_MOTOR_COUNT] = {0};
 	const struct device *failed = NULL;
 	int rc = 0;
 
@@ -786,26 +922,38 @@ static int icl57_group_set_setpoints(const struct device *const *devs, size_t n,
 		return -EINVAL;
 	}
 	icl57_bus_lock();
+	/* Refused before anything is stopped: a setpoint the write loop would refuse
+	 * must not halt a pair that is moving. */
+	icl57_group_snapshot(devs, n, seen, live, referenced);
+	rc = icl57_group_may_write(live, referenced, n);
 	for (size_t i = 0; i < n && rc == 0; i++) {
-		for (size_t k = 0; k < n; k++) {
-			struct actuator_common_data *cd = devs[k]->data;
-			k_spinlock_key_t key = k_spin_lock(&cd->lock);
-
-			seen[k] = cd->state;
-			referenced[k] =
-				cd->referenced || !(cd->caps & ACTUATOR_CAP_NEEDS_REFERENCE);
-			k_spin_unlock(&cd->lock, key);
-			live[k] =
-				seen[k] == ACTUATOR_STATE_READY || seen[k] == ACTUATOR_STATE_ACTIVE;
+		rc = icl57_setpoint_pulses(devs[i], mode, values[i], &pulses[i]);
+		failed = rc != 0 ? devs[i] : NULL;
+	}
+	/* Every stop goes out before any wait, so neither motor of a pair keeps
+	 * running while the other is held stopped. */
+	for (size_t i = 0; i < n && rc == 0; i++) {
+		rc = icl57_retarget_begin(devs[i], pulses[i], &act[i]);
+		failed = rc != 0 ? devs[i] : NULL;
+	}
+	for (size_t i = 0; i < n && rc == 0; i++) {
+		if (act[i] == ICL57_RETARGET_STOP) {
+			rc = icl57_wait_idle(devs[i]);
+			failed = rc != 0 ? devs[i] : NULL;
 		}
+	}
+	for (size_t i = 0; i < n && rc == 0; i++) {
+		icl57_group_snapshot(devs, n, seen, live, referenced);
 		rc = icl57_group_may_write(live, referenced, n);
 		if (rc != 0) {
 			break;
 		}
-		rc = icl57_set_setpoint_locked(devs[i], mode, values[i]);
-		if (rc != 0) {
-			failed = devs[i];
-			break;
+		if (act[i] != ICL57_RETARGET_KEEP) {
+			rc = icl57_setpoint_write(devs[i], values[i], pulses[i]);
+			if (rc != 0) {
+				failed = devs[i];
+				break;
+			}
 		}
 		rc = actuator_report_setpoint_if_state(devs[i], mode, seen[i]);
 	}
@@ -836,7 +984,7 @@ int icl57_read_feedback(const struct device *dev, struct actuator_feedback *out)
 	int16_t vel = 0;
 	uint16_t state = 0, alarm = 0;
 	bool have_vel = false, have_state = false;
-	bool mapped = false, frame_lost = false;
+	bool mapped = false, frame_lost = false, runaway = false;
 
 	if (d->map_base != 0U) {
 		/* One transaction for the lot, through the mapping icl57_map_setup()
@@ -909,10 +1057,31 @@ int icl57_read_feedback(const struct device *dev, struct actuator_feedback *out)
 			}
 			break;
 		case ICL57_FRAME_LOST:
-			LOG_ERR("motor %u: position jumped %d -> %d and stayed: the drive has "
-				"reset and its position frame is void; re-home",
-				cfg->slave_id, d->fb_pulses, pos);
+			if (icl57_frame_jump_is_reset(pos, (uint32_t)cfg->counts_per_rev)) {
+				LOG_ERR("motor %u: position jumped %d -> %d and stayed: the drive "
+					"has reset and its position frame is void; re-home",
+					cfg->slave_id, d->fb_pulses, pos);
+			} else {
+				LOG_ERR("motor %u: position jumped %d -> %d and stayed, "
+					"unreachable "
+					"from target %d; position frame void; re-home",
+					cfg->slave_id, d->fb_pulses, pos,
+					d->have_last ? d->last_pulses : d->fb_pulses);
+			}
 			frame_lost = true;
+			break;
+		case ICL57_FRAME_RUNAWAY:
+			/* Stopped here, not left to an app: this driver has just seen its
+			 * drive run where it was not sent. Torque stays on; the app's stop
+			 * takes it off. */
+			(void)icl57_mb_write_reg(d->iface, cfg->slave_id, ICL57_REG_TRIGGER,
+						 ICL57_TRIG_ESTOP);
+			d->retriggers_left = 0;
+			LOG_ERR("motor %u: uncommanded motion: at %d, last trusted %d, target %d; "
+				"quick-stopped, datum void; re-home",
+				cfg->slave_id, pos, d->fb_pulses,
+				d->have_last ? d->last_pulses : d->fb_pulses);
+			runaway = true;
 			break;
 		default:
 			break;
@@ -945,6 +1114,11 @@ int icl57_read_feedback(const struct device *dev, struct actuator_feedback *out)
 
 	if (frame_lost) {
 		out->fault_flags |= ICL57_FAULT_FRAME_LOST;
+		actuator_invalidate_reference(dev);
+	}
+	if (runaway) {
+		/* The measured position is published: the carriage is there. */
+		out->fault_flags |= ICL57_FAULT_UNCOMMANDED;
 		actuator_invalidate_reference(dev);
 	}
 
@@ -1201,6 +1375,7 @@ static int icl57_init(const struct device *dev)
 		.decel = cfg->decel,
 	};
 	d->invert = cfg->invert;
+	d->stop_wait_ms = icl57_stop_wait_ms(cfg->quick_stop_ms);
 	d->common.state = ACTUATOR_STATE_DISABLED;
 	d->common.caps = cfg->caps;
 	d->cb_storage.pool = d->cb_pool;
