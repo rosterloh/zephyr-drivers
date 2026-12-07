@@ -25,6 +25,8 @@ include: [base.yaml, pinctrl-device.yaml]
 child-binding:
   description: PCNT unit configured as an encoder input.
 
+  class: sensor
+
   properties:
     reg:
       type: int
