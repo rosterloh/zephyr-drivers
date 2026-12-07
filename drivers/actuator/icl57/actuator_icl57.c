@@ -188,6 +188,8 @@ int icl57_repin(const struct device *dev, bool stopped)
 		if (icl57_read_command_pulses(dev, &here) < 0 ||
 		    icl57_pr0_move(dev, here, d->tuning.rpm) < 0) {
 			rc = -EIO;
+		} else {
+			d->anchor_pulses = here;
 		}
 	}
 	d->repin_pending = rc != 0;
@@ -842,6 +844,10 @@ static int icl57_setpoint_write(const struct device *dev, float value, int32_t p
 		cfg->slave_id, (double)value, pulses, rpm, cfg->counts_per_rev,
 		(double)d->zero_rad);
 
+	/* The new move starts here: after a retarget's stop this is the post-stop
+	 * re-read, so a target behind the overshoot is inside the band. Moved before
+	 * the write, since a write that fails may still have reached the drive. */
+	d->anchor_pulses = d->fb_pulses;
 	if (icl57_pr0_move(dev, pulses, rpm) < 0) {
 		return -EIO;
 	}
@@ -1040,11 +1046,12 @@ int icl57_read_feedback(const struct device *dev, struct actuator_feedback *out)
 	 * clears have_fb, so its legitimate re-zero is never compared. */
 	uint32_t now_ms = k_uptime_get_32();
 	bool suspect = false;
+	bool watching = actuator_is_referenced(dev) && d->have_fb;
 
-	if (actuator_is_referenced(dev) && d->have_fb) {
+	if (watching) {
 		bool running = have_state && (state & ICL57_MOTION_RUNNING) != 0U;
 
-		switch (icl57_frame_check(&d->frame_watch, d->fb_pulses, d->last_pulses,
+		switch (icl57_frame_check(&d->frame_watch, d->anchor_pulses, d->last_pulses,
 					  d->have_last, pos, running,
 					  (uint32_t)cfg->counts_per_rev)) {
 		case ICL57_FRAME_SUSPECT:
@@ -1053,9 +1060,10 @@ int icl57_read_feedback(const struct device *dev, struct actuator_feedback *out)
 					"would",
 					cfg->slave_id, d->fb_pulses, pos);
 			} else {
-				LOG_WRN("motor %u: position %d unreachable from %d; re-reading "
-					"before trusting it",
-					cfg->slave_id, pos, d->fb_pulses);
+				LOG_WRN("motor %u: position %d unreachable on move %d -> %d; "
+					"re-reading before trusting it",
+					cfg->slave_id, pos, d->anchor_pulses,
+					d->have_last ? d->last_pulses : d->anchor_pulses);
 				suspect = true;
 			}
 			break;
@@ -1080,10 +1088,10 @@ int icl57_read_feedback(const struct device *dev, struct actuator_feedback *out)
 			(void)icl57_mb_write_reg(d->iface, cfg->slave_id, ICL57_REG_TRIGGER,
 						 ICL57_TRIG_ESTOP);
 			d->retriggers_left = 0;
-			LOG_ERR("motor %u: uncommanded motion: at %d, last trusted %d, target %d; "
+			LOG_ERR("motor %u: uncommanded motion: at %d, move %d -> %d; "
 				"quick-stopped, datum void; re-home",
-				cfg->slave_id, pos, d->fb_pulses,
-				d->have_last ? d->last_pulses : d->fb_pulses);
+				cfg->slave_id, pos, d->anchor_pulses,
+				d->have_last ? d->last_pulses : d->anchor_pulses);
 			runaway = true;
 			break;
 		default:
@@ -1103,6 +1111,11 @@ int icl57_read_feedback(const struct device *dev, struct actuator_feedback *out)
 		d->fb_pulses = pos;
 		d->fb_uptime_ms = now_ms;
 		d->have_fb = true;
+		/* Unwatched (unhomed, or the first sample after homing) or a voided
+		 * frame: there is no move to hold the band to, so start it here. */
+		if (!watching || frame_lost || runaway) {
+			d->anchor_pulses = pos;
+		}
 	}
 
 	d->have_fb_state = have_state;

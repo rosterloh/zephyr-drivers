@@ -496,6 +496,9 @@ struct icl57_data {
 	uint32_t fb_uptime_ms;
 	bool have_fb;
 	struct icl57_frame_watch frame_watch; /* an unconfirmed jump; see icl57_frame_check() */
+	/* Where the current commanded move started: the frame watch's band runs from
+	 * here to the target. Moved only by a move this driver starts or a re-zero. */
+	int32_t anchor_pulses;
 	bool clamp_warned;         /* true while a clamped-setpoint warning is outstanding */
 	bool limit_warned;         /* true while a limit-asserted warning is outstanding   */
 	bool alarm_detect_checked; /* Pr4.22 and the identity registers, once per boot */
