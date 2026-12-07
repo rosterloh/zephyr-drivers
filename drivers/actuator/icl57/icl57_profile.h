@@ -398,17 +398,17 @@ static inline enum icl57_pr_status icl57_pr_status_decode(uint16_t v, unsigned i
 }
 
 /*
- * Could a drive last trusted at `trusted`, whose last accepted target is
+ * Could a drive whose move started at `anchor`, toward its last accepted target
  * `target` (if `have_target`), now read `now`? A PR0 move only runs from where
  * the drive was toward its target, so the answer is "between the two", widened
  * by a quarter rev for overshoot and jitter. Elapsed time is deliberately not a
  * term: a power cycle is seconds of failed reads, and a time-based reach grows
  * over that outage until the reset it should catch looks reachable.
  */
-static inline bool icl57_frame_plausible(int32_t trusted, int32_t target, bool have_target,
+static inline bool icl57_frame_plausible(int32_t anchor, int32_t target, bool have_target,
 					 int32_t now, uint32_t counts_per_rev)
 {
-	int64_t lo = trusted, hi = trusted;
+	int64_t lo = anchor, hi = anchor;
 	int64_t slack = counts_per_rev / 4U;
 
 	if (have_target) {
@@ -419,7 +419,10 @@ static inline bool icl57_frame_plausible(int32_t trusted, int32_t target, bool h
 }
 
 /*
- * Frame-loss check for one feedback sample against the last trusted one.
+ * Frame-loss check for one feedback sample against the commanded move: the band
+ * from `anchor`, where the move started, to its target. The anchor must not
+ * follow accepted samples: a run-on slower than a quarter rev per sample would
+ * then never leave the band.
  *
  * An iCL57 that browns out or resets comes back reading position ~0 wherever it
  * stopped, and nothing on the drive records it: no uptime or boot counter in the
@@ -449,11 +452,11 @@ struct icl57_frame_watch {
 	bool pending;
 };
 
-static inline enum icl57_frame icl57_frame_check(struct icl57_frame_watch *w, int32_t trusted,
+static inline enum icl57_frame icl57_frame_check(struct icl57_frame_watch *w, int32_t anchor,
 						 int32_t target, bool have_target, int32_t now,
 						 bool running, uint32_t counts_per_rev)
 {
-	if (icl57_frame_plausible(trusted, target, have_target, now, counts_per_rev)) {
+	if (icl57_frame_plausible(anchor, target, have_target, now, counts_per_rev)) {
 		w->pending = false;
 		return ICL57_FRAME_OK;
 	}

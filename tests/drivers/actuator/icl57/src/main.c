@@ -27,6 +27,27 @@
 #define PERIOD 100U
 #define CEIL   300U
 
+/* Feeds a carriage moving `step` pulses per poll from `start` through the frame
+ * check as the poller does: the band's anchor stays where the move started.
+ * Returns the first LOST or RUNAWAY, with its sample number in *at, or OK. */
+static enum icl57_frame icl57_feed(int32_t anchor, int32_t target, int32_t start, int32_t step,
+				   int n, bool running, int *at)
+{
+	struct icl57_frame_watch w = {0};
+
+	for (int i = 1; i <= n; i++) {
+		enum icl57_frame f =
+			icl57_frame_check(&w, anchor, target, true, start + i * step, running, CPR);
+
+		if (f == ICL57_FRAME_LOST || f == ICL57_FRAME_RUNAWAY) {
+			*at = i;
+			return f;
+		}
+	}
+	*at = n;
+	return ICL57_FRAME_OK;
+}
+
 static void icl57_profile_checks(void)
 {
 	/* An ordinary abort re-pins as it always has; after a stop only a drive
@@ -480,6 +501,23 @@ static void icl57_profile_checks(void)
 	w = (struct icl57_frame_watch){0};
 	CHECK(icl57_frame_check(&w, 92857, 92857, true, 7, true, CPR) == ICL57_FRAME_SUSPECT);
 	CHECK(icl57_frame_check(&w, 92857, 92857, true, 92850, true, CPR) == ICL57_FRAME_OK);
+
+	/* A run-on from rest at the target (300 mm, 42857 on a 70 mm/rev belt) at
+	 * ~860 pulses per poll. A band that follows each accepted sample never sees
+	 * it; one anchored at the move's start does: it leaves the quarter rev of
+	 * slack on sample 3 (SUSPECT) and is stopped on sample 4. */
+	int at = 0;
+
+	CHECK(icl57_feed(42857, 42857, 42857, -860, 20, true, &at) == ICL57_FRAME_RUNAWAY);
+	CHECK(at == 4);
+	/* The same samples with the drive reporting itself at rest: LOST. */
+	CHECK(icl57_feed(42857, 42857, 42857, -860, 20, false, &at) == ICL57_FRAME_LOST);
+	CHECK(at == 4);
+	/* A commanded move from the anchor to 200 mm (28571) that overshoots by
+	 * just under a quarter rev is never unreachable. */
+	CHECK(icl57_feed(42857, 28571, 42857, -860, 19, true, &at) == ICL57_FRAME_OK);
+	CHECK(icl57_frame_plausible(42857, 28571, true, 28571 - 2500, CPR));
+	CHECK(!icl57_frame_plausible(42857, 28571, true, 28571 - 2501, CPR));
 
 	/* A confirmed jump is a reset only when it lands near 0. */
 	CHECK(icl57_frame_jump_is_reset(-3, CPR));
