@@ -473,6 +473,27 @@ static inline enum icl57_frame icl57_frame_check(struct icl57_frame_watch *w, in
 	return ICL57_FRAME_SUSPECT;
 }
 
+/*
+ * The band's anchor after a sample of a homed drive. An idle drive within the
+ * arrival tolerance of its target has finished the move (resting error is up to
+ * ~1115 pulses on a loaded screw axis, inside cpr/ICL57_HOMING_ARRIVE_DIV), so
+ * the band shrinks to the target and a run-on back along the move leaves it.
+ * Running, idle short of the target, or no 0x1003 state: the move is not known
+ * to be over, so the anchor stays.
+ */
+static inline int32_t icl57_anchor_settled(int32_t anchor, int32_t target, bool have_target,
+					   int32_t now, bool have_state, bool running,
+					   uint32_t counts_per_rev)
+{
+	int64_t off = (int64_t)now - (int64_t)target;
+	int64_t tol = counts_per_rev / ICL57_HOMING_ARRIVE_DIV;
+
+	if (!have_target || !have_state || running || off > tol || off < -tol) {
+		return anchor;
+	}
+	return target;
+}
+
 /* A confirmed jump that lands within a quarter rev of 0 is the reset signature;
  * anywhere else it is a drive that moved, not one that restarted. */
 static inline bool icl57_frame_jump_is_reset(int32_t now, uint32_t counts_per_rev)
