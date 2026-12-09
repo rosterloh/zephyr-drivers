@@ -48,6 +48,31 @@ static enum icl57_frame icl57_feed(int32_t anchor, int32_t target, int32_t start
 	return ICL57_FRAME_OK;
 }
 
+/* A move from `anchor` to `target`, sampled as the poller does: the anchor moves
+ * only through icl57_anchor_settled() on an accepted sample. Returns the first
+ * LOST or RUNAWAY, with its sample number in *at, or OK. */
+static enum icl57_frame icl57_feed_seq(int32_t anchor, int32_t target, const int32_t *pos,
+				       const bool *running, int n, int *at)
+{
+	struct icl57_frame_watch w = {0};
+
+	for (int i = 0; i < n; i++) {
+		enum icl57_frame f =
+			icl57_frame_check(&w, anchor, target, true, pos[i], running[i], CPR);
+
+		if (f == ICL57_FRAME_LOST || f == ICL57_FRAME_RUNAWAY) {
+			*at = i + 1;
+			return f;
+		}
+		if (f == ICL57_FRAME_OK) {
+			anchor = icl57_anchor_settled(anchor, target, true, pos[i], true,
+						      running[i], CPR);
+		}
+	}
+	*at = n;
+	return ICL57_FRAME_OK;
+}
+
 static void icl57_profile_checks(void)
 {
 	/* An ordinary abort re-pins as it always has; after a stop only a drive
@@ -518,6 +543,51 @@ static void icl57_profile_checks(void)
 	CHECK(icl57_feed(42857, 28571, 42857, -860, 19, true, &at) == ICL57_FRAME_OK);
 	CHECK(icl57_frame_plausible(42857, 28571, true, 28571 - 2500, CPR));
 	CHECK(!icl57_frame_plausible(42857, 28571, true, 28571 - 2501, CPR));
+
+	/* A move 28571 -> 42857 that comes to rest 1000 pulses past the target (a
+	 * screw axis's resting error), then runs back along the move at 860 pulses
+	 * per poll: the band shrank to the target on arrival (40357 to 45357), so
+	 * the run-on leaves it on its fifth sample and is RUNAWAY on its sixth.
+	 * With the anchor left at the move's start it never leaves the band. */
+	{
+		int32_t pos[40];
+		bool run[40];
+		int n = 0;
+
+		for (int32_t p = 28571 + 860; p < 42857; p += 860) {
+			pos[n] = p;
+			run[n++] = true;
+		}
+		for (int k = 0; k < 3; k++) {
+			pos[n] = 42857 + 1000;
+			run[n++] = false;
+		}
+		int arrived = n;
+
+		for (int k = 1; k <= 10; k++) {
+			pos[n] = 42857 + 1000 - k * 860;
+			run[n++] = true;
+		}
+		CHECK(icl57_feed_seq(28571, 42857, pos, run, n, &at) == ICL57_FRAME_RUNAWAY);
+		CHECK(at == arrived + 6);
+	}
+
+	/* Collapse only on an idle sample within cpr/5 of the target. */
+	CHECK(icl57_anchor_settled(28571, 42857, true, 42857 + 2000, true, false, CPR) == 42857);
+	CHECK(icl57_anchor_settled(28571, 42857, true, 42857 - 2000, true, false, CPR) == 42857);
+	CHECK(icl57_anchor_settled(28571, 42857, true, 42857 - 2001, true, false, CPR) == 28571);
+	/* Passing the target while still running is not arrival. */
+	CHECK(icl57_anchor_settled(28571, 42857, true, 42857, true, true, CPR) == 28571);
+	/* No 0x1003 state, or no target: the move is not known to be over. */
+	CHECK(icl57_anchor_settled(28571, 42857, true, 42857, false, false, CPR) == 28571);
+	CHECK(icl57_anchor_settled(28571, 42857, false, 42857, true, false, CPR) == 28571);
+	/* An overshoot that rings back, then rests: never unreachable. */
+	{
+		const int32_t pos[] = {34000, 40000, 44800, 45300, 44000, 43200, 42900, 42880};
+		const bool run[] = {true, true, true, true, true, true, false, false};
+
+		CHECK(icl57_feed_seq(28571, 42857, pos, run, 8, &at) == ICL57_FRAME_OK);
+	}
 
 	/* A confirmed jump is a reset only when it lands near 0. */
 	CHECK(icl57_frame_jump_is_reset(-3, CPR));

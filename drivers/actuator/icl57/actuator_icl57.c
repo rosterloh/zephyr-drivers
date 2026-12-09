@@ -1112,9 +1112,15 @@ int icl57_read_feedback(const struct device *dev, struct actuator_feedback *out)
 		d->fb_uptime_ms = now_ms;
 		d->have_fb = true;
 		/* Unwatched (unhomed, or the first sample after homing) or a voided
-		 * frame: there is no move to hold the band to, so start it here. */
+		 * frame: there is no move to hold the band to, so start it here. A
+		 * watched move that has arrived holds the band to its target. */
 		if (!watching || frame_lost || runaway) {
 			d->anchor_pulses = pos;
+		} else {
+			d->anchor_pulses = icl57_anchor_settled(
+				d->anchor_pulses, d->last_pulses, d->have_last, pos, have_state,
+				(state & ICL57_MOTION_RUNNING) != 0U,
+				(uint32_t)cfg->counts_per_rev);
 		}
 	}
 
