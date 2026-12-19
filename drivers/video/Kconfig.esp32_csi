@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Richard Osterloh
 # SPDX-License-Identifier: Apache-2.0
 
-config VIDEO_ESP32_CSI
-	bool "ESP32 MIPI CSI-2 camera receiver"
+config VIDEO_ESP32_CSI_OOT
+	bool "ESP32 MIPI CSI-2 camera receiver (out-of-tree)"
 	default y
 	depends on DT_HAS_ESPRESSIF_ESP_MIPI_CSI_ENABLED
 	depends on SOC_SERIES_ESP32P4
@@ -15,3 +15,7 @@ config VIDEO_ESP32_CSI
 	  RAW8, RAW10 and RAW12 (Bayer or greyscale) are captured as they arrive
 	  on the link. The ISP is only used as a passthrough, so frames are not
 	  demosaiced.
+
+	  Zephyr's in-tree driver is CONFIG_VIDEO_ESP32_CSI and binds a different
+	  compatible, "espressif,esp32-csi". The two symbols must differ: Kconfig
+	  merges same-named ones, and enabling either then builds both drivers.
