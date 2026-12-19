@@ -18,9 +18,9 @@ tests:
     extra_args:
       - SHIELD=raspberry_pi_camera_module_1
     extra_configs:
-      - CONFIG_VIDEO_ESP32_CSI=y
+      - CONFIG_VIDEO_ESP32_CSI_OOT=y
   drivers.video.esp32_csi.build.pivariety:
     extra_args:
       - SHIELD=arducam_tof_camera
     extra_configs:
-      - CONFIG_VIDEO_ESP32_CSI=y
+      - CONFIG_VIDEO_ESP32_CSI_OOT=y
