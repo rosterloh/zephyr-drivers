@@ -97,6 +97,7 @@ struct video_esp32_csi_data {
 	struct video_format fmt;
 	struct video_buffer *active_vbuf;
 	uint32_t trans_items; /* frame size expressed in 64-bit DMA items */
+	uint32_t frame_drops; /* frames overwritten for want of a free buffer */
 	bool streaming;
 	struct k_fifo fifo_in;
 	struct k_fifo fifo_out;
@@ -313,19 +314,26 @@ static void video_esp32_csi_isr(void *arg)
 		struct video_buffer *done = data->active_vbuf;
 		struct video_buffer *next;
 
-		if (done != NULL) {
-			done->timestamp = k_uptime_get_32();
-			k_fifo_put(&data->fifo_out, done);
-			CSI_RAISE_SIG(data, VIDEO_BUF_DONE);
+		/* A frame finishing during teardown must not restart the DMA. */
+		if (!data->streaming || done == NULL) {
+			return;
 		}
 
+		/*
+		 * With no free buffer, reuse this one and drop its frame: enqueue()
+		 * cannot restart a stopped DMA, so stopping here would end the stream.
+		 */
 		next = k_fifo_get(&data->fifo_in, K_NO_WAIT);
-		if (next != NULL) {
-			csi_dma_arm(dev, next);
-		} else {
-			data->active_vbuf = NULL;
-			CSI_RAISE_SIG(data, VIDEO_BUF_ERROR);
+		if (next == NULL) {
+			data->frame_drops++;
+			csi_dma_arm(dev, done);
+			return;
 		}
+
+		done->timestamp = k_uptime_get_32();
+		k_fifo_put(&data->fifo_out, done);
+		csi_dma_arm(dev, next);
+		CSI_RAISE_SIG(data, VIDEO_BUF_DONE);
 	} else if (status & ~CSI_DMA_BENIGN_EVENTS) {
 		LOG_ERR("DW-GDMA error status 0x%08x", status);
 		CSI_RAISE_SIG(data, VIDEO_BUF_ERROR);
@@ -558,11 +566,15 @@ static int video_esp32_csi_set_stream(const struct device *dev, bool enable,
 		if (video_stream_stop(cfg->source_dev, type)) {
 			return -EIO;
 		}
+		/* Before disabling the DMA, so the ISR cannot re-arm it. */
+		data->streaming = false;
 		mipi_csi_brg_ll_enable(data->hal.bridge_dev, false);
 		dw_gdma_ll_channel_enable(dma, cfg->dma_channel, false);
 		/* Close the ISP's MIPI gate again; csi_hw_start() reopens it. */
 		csi_isp_stop();
-		data->streaming = false;
+		if (data->frame_drops > 0) {
+			LOG_DBG("%u frames dropped", data->frame_drops);
+		}
 		/*
 		 * Leave active_vbuf alone: video_stream_stop() calls flush(cancel)
 		 * straight after this, and that is what hands the armed buffer back
@@ -602,12 +614,17 @@ static int video_esp32_csi_set_stream(const struct device *dev, bool enable,
 	csi_dma_arm(dev, first);
 	mipi_csi_brg_ll_enable(data->hal.bridge_dev, true);
 
+	/* Before starting the source: the ISR ignores frames until this is set. */
+	data->frame_drops = 0;
+	data->streaming = true;
+
 	if (video_stream_start(cfg->source_dev, type)) {
+		data->streaming = false;
 		mipi_csi_brg_ll_enable(data->hal.bridge_dev, false);
 		dw_gdma_ll_channel_enable(dma, cfg->dma_channel, false);
 		/*
 		 * csi_dma_arm() checked the buffer out into active_vbuf. streaming
-		 * stays false here, so the teardown path that normally returns it via
+		 * is false again here, so the teardown path that normally returns it via
 		 * flush(cancel) never runs and the next set_stream would overwrite the
 		 * pointer. Hand it back explicitly.
 		 */
@@ -615,8 +632,6 @@ static int video_esp32_csi_set_stream(const struct device *dev, bool enable,
 		data->active_vbuf = NULL;
 		return -EIO;
 	}
-
-	data->streaming = true;
 
 	return 0;
 }
