@@ -29,10 +29,12 @@
 #include <esp_intr_alloc.h>
 #include <hal/clk_gate_ll.h>
 #include <hal/dw_gdma_ll.h>
+#include <hal/hal_utils.h>
 #include <hal/isp_ll.h>
 #include <hal/mipi_csi_brg_ll.h>
 #include <hal/mipi_csi_hal.h>
 #include <hal/mipi_csi_ll.h>
+#include <soc/clk_tree_defs.h>
 #include <soc/isp_struct.h>
 #include <soc/mipi_csi_bridge_struct.h>
 #include <soc/mipi_csi_host_struct.h>
@@ -50,6 +52,11 @@ LOG_MODULE_REGISTER(video_esp32_csi, CONFIG_VIDEO_LOG_LEVEL);
 
 /* Bounded wait for the DW-GDMA bus clock to come up after ungating it. */
 #define CSI_DMA_CLK_TIMEOUT_US 100
+
+/* ISP clock: the 240 MHz PLL through an integer divider, 120 MHz at most. */
+#define CSI_ISP_CLK_SRC_HZ  MHZ(240)
+#define CSI_ISP_CLK_DIV_MIN 2
+#define CSI_ISP_CLK_DIV_MAX 256
 
 /*
  * The DMA destination must start on a cache line, or invalidating the head of
@@ -157,6 +164,34 @@ static inline size_t csi_cache_len(const struct video_buffer *vbuf)
 }
 
 /*
+ * The ISP takes one pixel per clock, so its clock must keep up with the sensor.
+ * Left alone it runs from the 40 MHz crystal, the reset default. Sensors that do
+ * not report VIDEO_CID_PIXEL_RATE get the fastest setting.
+ */
+static void csi_isp_clock_start(const struct device *dev)
+{
+	const struct video_esp32_csi_config *cfg = dev->config;
+	struct video_control ctrl = {.id = VIDEO_CID_PIXEL_RATE};
+	hal_utils_clk_div_t div = {.integer = CSI_ISP_CLK_DIV_MIN};
+	unsigned int key;
+
+	if (video_get_ctrl(cfg->source_dev, &ctrl) == 0 && ctrl.val64 > 0) {
+		div.integer = CLAMP(CSI_ISP_CLK_SRC_HZ / ctrl.val64, CSI_ISP_CLK_DIV_MIN,
+				    CSI_ISP_CLK_DIV_MAX);
+	}
+
+	LOG_DBG("ISP clock %u Hz", (uint32_t)(CSI_ISP_CLK_SRC_HZ / div.integer));
+
+	key = irq_lock();
+	clk_gate_ll_ref_240m_clk_en(true);
+	isp_ll_enable_module_clock(true);
+	isp_ll_select_clk_source(ISP_CLK_SRC_PLL240);
+	isp_ll_set_clock_div(&div);
+	isp_ll_reset_module_clock();
+	irq_unlock(key);
+}
+
+/*
  * ---------------------------------------------------------------------------
  * ISP stage
  *
@@ -182,10 +217,11 @@ static inline size_t csi_cache_len(const struct video_buffer *vbuf)
  * as the DVP driver needing arbitration.
  * ---------------------------------------------------------------------------
  */
-static void csi_isp_start(struct video_esp32_csi_data *data, uint8_t bpp)
+static void csi_isp_start(const struct device *dev, uint8_t bpp)
 {
-	isp_ll_enable_module_clock(true);
-	isp_ll_reset_module_clock();
+	struct video_esp32_csi_data *data = dev->data;
+
+	csi_isp_clock_start(dev);
 	isp_ll_init(&ISP);
 	isp_ll_clk_enable(&ISP, true);
 	isp_ll_set_input_data_source(&ISP, ISP_INPUT_DATA_SOURCE_CSI);
@@ -507,7 +543,7 @@ static int csi_hw_start(const struct device *dev)
 	 */
 	data->hal.bridge_dev->frame_cfg.vadr_num_check = 1;
 
-	csi_isp_start(data, bpp);
+	csi_isp_start(dev, bpp);
 
 	return 0;
 }
