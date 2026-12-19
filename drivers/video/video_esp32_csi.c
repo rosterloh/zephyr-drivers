@@ -289,12 +289,6 @@ static void csi_dma_arm(const struct device *dev, struct video_buffer *vbuf)
 	dw_gdma_dev_t *dma = DW_GDMA_LL_GET_HW(0);
 	uint8_t ch = cfg->dma_channel;
 
-	/*
-	 * Drop any stale/dirty cache lines so nothing is written back over the
-	 * DMA data, and so the CPU re-reads from PSRAM once the frame lands.
-	 */
-	sys_cache_data_invd_range(vbuf->buffer, csi_cache_len(vbuf));
-
 	dw_gdma_ll_channel_set_src_addr(dma, ch, MIPI_CSI_BRG_MEM_BASE);
 	dw_gdma_ll_channel_set_dst_addr(dma, ch, (uint32_t)(uintptr_t)vbuf->buffer);
 	dw_gdma_ll_channel_set_trans_block_size(dma, ch, data->trans_items);
@@ -320,7 +314,6 @@ static void video_esp32_csi_isr(void *arg)
 		struct video_buffer *next;
 
 		if (done != NULL) {
-			sys_cache_data_invd_range(done->buffer, csi_cache_len(done));
 			done->timestamp = k_uptime_get_32();
 			k_fifo_put(&data->fifo_out, done);
 			CSI_RAISE_SIG(data, VIDEO_BUF_DONE);
@@ -722,6 +715,13 @@ static int video_esp32_csi_enqueue(const struct device *dev, struct video_buffer
 
 	vbuf->bytesused = (uint32_t)data->fmt.pitch * data->fmt.height;
 	vbuf->line_offset = 0;
+
+	/*
+	 * Drop dirty lines so nothing is written back over the DMA data. Here and
+	 * not in the ISR: a frame is megabytes, and the next one is already arriving
+	 * while the ISR arms the DMA.
+	 */
+	sys_cache_data_invd_range(vbuf->buffer, csi_cache_len(vbuf));
 	k_fifo_put(&data->fifo_in, vbuf);
 
 	return 0;
@@ -736,6 +736,9 @@ static int video_esp32_csi_dequeue(const struct device *dev, struct video_buffer
 	if (*vbuf == NULL) {
 		return -EAGAIN;
 	}
+
+	/* Drop lines read in while the DMA was writing, so the CPU sees the frame. */
+	sys_cache_data_invd_range((*vbuf)->buffer, csi_cache_len(*vbuf));
 
 	return 0;
 }
