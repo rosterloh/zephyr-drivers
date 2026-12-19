@@ -639,10 +639,22 @@ static int video_esp32_csi_set_stream(const struct device *dev, bool enable,
 static int video_esp32_csi_get_caps(const struct device *dev, struct video_caps *caps)
 {
 	const struct video_esp32_csi_config *cfg = dev->config;
+	int ret;
 
+	ret = video_get_caps(cfg->source_dev, caps);
+	if (ret < 0) {
+		return ret;
+	}
+
+	/*
+	 * After the source, which may set its own: buffers are this driver's. With
+	 * fewer than two, the ISR never has one free to swap in and drops every frame.
+	 */
 	caps->min_vbuf_count = 2;
+	/* The L2 line is what cache maintenance on PSRAM rounds to. */
+	caps->buf_align = CONFIG_SOC_ESP32P4_CACHE_L2_LINE_SIZE;
 
-	return video_get_caps(cfg->source_dev, caps);
+	return 0;
 }
 
 /*
@@ -663,11 +675,13 @@ static int video_esp32_csi_get_caps(const struct device *dev, struct video_caps 
  * This must be applied on BOTH set_fmt() and get_fmt(). get_fmt() does not
  * return the stored format, it re-queries the source and recomputes the size,
  * so padding only in set_fmt() leaves every consumer allocating the unpadded
- * length while the DMA writes the padded one.
+ * length while the DMA writes the padded one. The same goes for fmt.size, which
+ * some consumers allocate from instead of the pitch.
  */
 static void csi_pad_pitch(struct video_format *fmt)
 {
 	fmt->pitch = ROUND_UP(fmt->pitch, sizeof(uint32_t));
+	fmt->size = fmt->pitch * fmt->height;
 }
 
 static int video_esp32_csi_get_fmt(const struct device *dev, struct video_format *fmt)
