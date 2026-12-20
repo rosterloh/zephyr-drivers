@@ -29,10 +29,12 @@
 #include <esp_intr_alloc.h>
 #include <hal/clk_gate_ll.h>
 #include <hal/dw_gdma_ll.h>
+#include <hal/hal_utils.h>
 #include <hal/isp_ll.h>
 #include <hal/mipi_csi_brg_ll.h>
 #include <hal/mipi_csi_hal.h>
 #include <hal/mipi_csi_ll.h>
+#include <soc/clk_tree_defs.h>
 #include <soc/isp_struct.h>
 #include <soc/mipi_csi_bridge_struct.h>
 #include <soc/mipi_csi_host_struct.h>
@@ -50,6 +52,11 @@ LOG_MODULE_REGISTER(video_esp32_csi, CONFIG_VIDEO_LOG_LEVEL);
 
 /* Bounded wait for the DW-GDMA bus clock to come up after ungating it. */
 #define CSI_DMA_CLK_TIMEOUT_US 100
+
+/* ISP clock: the 240 MHz PLL through an integer divider, 120 MHz at most. */
+#define CSI_ISP_CLK_SRC_HZ  MHZ(240)
+#define CSI_ISP_CLK_DIV_MIN 2
+#define CSI_ISP_CLK_DIV_MAX 256
 
 /*
  * The DMA destination must start on a cache line, or invalidating the head of
@@ -90,6 +97,7 @@ struct video_esp32_csi_data {
 	struct video_format fmt;
 	struct video_buffer *active_vbuf;
 	uint32_t trans_items; /* frame size expressed in 64-bit DMA items */
+	uint32_t frame_drops; /* frames overwritten for want of a free buffer */
 	bool streaming;
 	struct k_fifo fifo_in;
 	struct k_fifo fifo_out;
@@ -157,6 +165,34 @@ static inline size_t csi_cache_len(const struct video_buffer *vbuf)
 }
 
 /*
+ * The ISP takes one pixel per clock, so its clock must keep up with the sensor.
+ * Left alone it runs from the 40 MHz crystal, the reset default. Sensors that do
+ * not report VIDEO_CID_PIXEL_RATE get the fastest setting.
+ */
+static void csi_isp_clock_start(const struct device *dev)
+{
+	const struct video_esp32_csi_config *cfg = dev->config;
+	struct video_control ctrl = {.id = VIDEO_CID_PIXEL_RATE};
+	hal_utils_clk_div_t div = {.integer = CSI_ISP_CLK_DIV_MIN};
+	unsigned int key;
+
+	if (video_get_ctrl(cfg->source_dev, &ctrl) == 0 && ctrl.val64 > 0) {
+		div.integer = CLAMP(CSI_ISP_CLK_SRC_HZ / ctrl.val64, CSI_ISP_CLK_DIV_MIN,
+				    CSI_ISP_CLK_DIV_MAX);
+	}
+
+	LOG_DBG("ISP clock %u Hz", (uint32_t)(CSI_ISP_CLK_SRC_HZ / div.integer));
+
+	key = irq_lock();
+	clk_gate_ll_ref_240m_clk_en(true);
+	isp_ll_enable_module_clock(true);
+	isp_ll_select_clk_source(ISP_CLK_SRC_PLL240);
+	isp_ll_set_clock_div(&div);
+	isp_ll_reset_module_clock();
+	irq_unlock(key);
+}
+
+/*
  * ---------------------------------------------------------------------------
  * ISP stage
  *
@@ -182,10 +218,11 @@ static inline size_t csi_cache_len(const struct video_buffer *vbuf)
  * as the DVP driver needing arbitration.
  * ---------------------------------------------------------------------------
  */
-static void csi_isp_start(struct video_esp32_csi_data *data, uint8_t bpp)
+static void csi_isp_start(const struct device *dev, uint8_t bpp)
 {
-	isp_ll_enable_module_clock(true);
-	isp_ll_reset_module_clock();
+	struct video_esp32_csi_data *data = dev->data;
+
+	csi_isp_clock_start(dev);
 	isp_ll_init(&ISP);
 	isp_ll_clk_enable(&ISP, true);
 	isp_ll_set_input_data_source(&ISP, ISP_INPUT_DATA_SOURCE_CSI);
@@ -253,12 +290,6 @@ static void csi_dma_arm(const struct device *dev, struct video_buffer *vbuf)
 	dw_gdma_dev_t *dma = DW_GDMA_LL_GET_HW(0);
 	uint8_t ch = cfg->dma_channel;
 
-	/*
-	 * Drop any stale/dirty cache lines so nothing is written back over the
-	 * DMA data, and so the CPU re-reads from PSRAM once the frame lands.
-	 */
-	sys_cache_data_invd_range(vbuf->buffer, csi_cache_len(vbuf));
-
 	dw_gdma_ll_channel_set_src_addr(dma, ch, MIPI_CSI_BRG_MEM_BASE);
 	dw_gdma_ll_channel_set_dst_addr(dma, ch, (uint32_t)(uintptr_t)vbuf->buffer);
 	dw_gdma_ll_channel_set_trans_block_size(dma, ch, data->trans_items);
@@ -283,20 +314,26 @@ static void video_esp32_csi_isr(void *arg)
 		struct video_buffer *done = data->active_vbuf;
 		struct video_buffer *next;
 
-		if (done != NULL) {
-			sys_cache_data_invd_range(done->buffer, csi_cache_len(done));
-			done->timestamp = k_uptime_get_32();
-			k_fifo_put(&data->fifo_out, done);
-			CSI_RAISE_SIG(data, VIDEO_BUF_DONE);
+		/* A frame finishing during teardown must not restart the DMA. */
+		if (!data->streaming || done == NULL) {
+			return;
 		}
 
+		/*
+		 * With no free buffer, reuse this one and drop its frame: enqueue()
+		 * cannot restart a stopped DMA, so stopping here would end the stream.
+		 */
 		next = k_fifo_get(&data->fifo_in, K_NO_WAIT);
-		if (next != NULL) {
-			csi_dma_arm(dev, next);
-		} else {
-			data->active_vbuf = NULL;
-			CSI_RAISE_SIG(data, VIDEO_BUF_ERROR);
+		if (next == NULL) {
+			data->frame_drops++;
+			csi_dma_arm(dev, done);
+			return;
 		}
+
+		done->timestamp = k_uptime_get_32();
+		k_fifo_put(&data->fifo_out, done);
+		csi_dma_arm(dev, next);
+		CSI_RAISE_SIG(data, VIDEO_BUF_DONE);
 	} else if (status & ~CSI_DMA_BENIGN_EVENTS) {
 		LOG_ERR("DW-GDMA error status 0x%08x", status);
 		CSI_RAISE_SIG(data, VIDEO_BUF_ERROR);
@@ -507,7 +544,7 @@ static int csi_hw_start(const struct device *dev)
 	 */
 	data->hal.bridge_dev->frame_cfg.vadr_num_check = 1;
 
-	csi_isp_start(data, bpp);
+	csi_isp_start(dev, bpp);
 
 	return 0;
 }
@@ -529,11 +566,15 @@ static int video_esp32_csi_set_stream(const struct device *dev, bool enable,
 		if (video_stream_stop(cfg->source_dev, type)) {
 			return -EIO;
 		}
+		/* Before disabling the DMA, so the ISR cannot re-arm it. */
+		data->streaming = false;
 		mipi_csi_brg_ll_enable(data->hal.bridge_dev, false);
 		dw_gdma_ll_channel_enable(dma, cfg->dma_channel, false);
 		/* Close the ISP's MIPI gate again; csi_hw_start() reopens it. */
 		csi_isp_stop();
-		data->streaming = false;
+		if (data->frame_drops > 0) {
+			LOG_DBG("%u frames dropped", data->frame_drops);
+		}
 		/*
 		 * Leave active_vbuf alone: video_stream_stop() calls flush(cancel)
 		 * straight after this, and that is what hands the armed buffer back
@@ -573,12 +614,17 @@ static int video_esp32_csi_set_stream(const struct device *dev, bool enable,
 	csi_dma_arm(dev, first);
 	mipi_csi_brg_ll_enable(data->hal.bridge_dev, true);
 
+	/* Before starting the source: the ISR ignores frames until this is set. */
+	data->frame_drops = 0;
+	data->streaming = true;
+
 	if (video_stream_start(cfg->source_dev, type)) {
+		data->streaming = false;
 		mipi_csi_brg_ll_enable(data->hal.bridge_dev, false);
 		dw_gdma_ll_channel_enable(dma, cfg->dma_channel, false);
 		/*
 		 * csi_dma_arm() checked the buffer out into active_vbuf. streaming
-		 * stays false here, so the teardown path that normally returns it via
+		 * is false again here, so the teardown path that normally returns it via
 		 * flush(cancel) never runs and the next set_stream would overwrite the
 		 * pointer. Hand it back explicitly.
 		 */
@@ -587,18 +633,28 @@ static int video_esp32_csi_set_stream(const struct device *dev, bool enable,
 		return -EIO;
 	}
 
-	data->streaming = true;
-
 	return 0;
 }
 
 static int video_esp32_csi_get_caps(const struct device *dev, struct video_caps *caps)
 {
 	const struct video_esp32_csi_config *cfg = dev->config;
+	int ret;
 
+	ret = video_get_caps(cfg->source_dev, caps);
+	if (ret < 0) {
+		return ret;
+	}
+
+	/*
+	 * After the source, which may set its own: buffers are this driver's. With
+	 * fewer than two, the ISR never has one free to swap in and drops every frame.
+	 */
 	caps->min_vbuf_count = 2;
+	/* The L2 line is what cache maintenance on PSRAM rounds to. */
+	caps->buf_align = CONFIG_SOC_ESP32P4_CACHE_L2_LINE_SIZE;
 
-	return video_get_caps(cfg->source_dev, caps);
+	return 0;
 }
 
 /*
@@ -619,11 +675,13 @@ static int video_esp32_csi_get_caps(const struct device *dev, struct video_caps 
  * This must be applied on BOTH set_fmt() and get_fmt(). get_fmt() does not
  * return the stored format, it re-queries the source and recomputes the size,
  * so padding only in set_fmt() leaves every consumer allocating the unpadded
- * length while the DMA writes the padded one.
+ * length while the DMA writes the padded one. The same goes for fmt.size, which
+ * some consumers allocate from instead of the pitch.
  */
 static void csi_pad_pitch(struct video_format *fmt)
 {
 	fmt->pitch = ROUND_UP(fmt->pitch, sizeof(uint32_t));
+	fmt->size = fmt->pitch * fmt->height;
 }
 
 static int video_esp32_csi_get_fmt(const struct device *dev, struct video_format *fmt)
@@ -686,6 +744,13 @@ static int video_esp32_csi_enqueue(const struct device *dev, struct video_buffer
 
 	vbuf->bytesused = (uint32_t)data->fmt.pitch * data->fmt.height;
 	vbuf->line_offset = 0;
+
+	/*
+	 * Drop dirty lines so nothing is written back over the DMA data. Here and
+	 * not in the ISR: a frame is megabytes, and the next one is already arriving
+	 * while the ISR arms the DMA.
+	 */
+	sys_cache_data_invd_range(vbuf->buffer, csi_cache_len(vbuf));
 	k_fifo_put(&data->fifo_in, vbuf);
 
 	return 0;
@@ -700,6 +765,9 @@ static int video_esp32_csi_dequeue(const struct device *dev, struct video_buffer
 	if (*vbuf == NULL) {
 		return -EAGAIN;
 	}
+
+	/* Drop lines read in while the DMA was writing, so the CPU sees the frame. */
+	sys_cache_data_invd_range((*vbuf)->buffer, csi_cache_len(*vbuf));
 
 	return 0;
 }
