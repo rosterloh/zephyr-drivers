@@ -5,3 +5,11 @@ config ACTUATOR_DXL
 	help
 	  Wraps the rosterloh dynamixel protocol driver and exposes each motor
 	  on the bus as an actuator device.
+
+config ACTUATOR_DXL_FEEDBACK_STACK_SIZE
+	int "Stack size of the feedback polling thread"
+	depends on ACTUATOR_DXL
+	default 1024
+	help
+	  One thread polls every enabled Dynamixel actuator. The application's
+	  feedback and state callbacks for them run on it too.

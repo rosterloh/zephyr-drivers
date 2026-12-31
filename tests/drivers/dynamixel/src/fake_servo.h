@@ -29,6 +29,7 @@ struct fake_servo {
 	bool corrupt_length; /* claim a 0xFFFF length field, CRC left as computed */
 	uint8_t error_byte;
 	bool answer_any_id; /* if true, reply regardless of addressed id (with own id) */
+	void (*on_read)(uint16_t addr); /* called once the reply to a READ is sent */
 
 	/* Capture of the most recent request */
 	uint8_t last_tx[FAKE_SERVO_LAST_TX_SIZE];

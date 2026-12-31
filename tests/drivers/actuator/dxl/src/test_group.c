@@ -58,6 +58,8 @@ static void grp_after_each(void *fixture)
 	(void)actuator_group_set_fault_policy(&arm, ACTUATOR_GROUP_POLICY_ISOLATE);
 	zassert_not_equal(actuator_get_state(ALPHA), ACTUATOR_STATE_FAULT);
 	zassert_not_equal(actuator_get_state(BETA), ACTUATOR_STATE_FAULT);
+	/* Or they go on polling through the next test */
+	(void)actuator_group_disable(&arm);
 	dxl_disable(iface);
 }
 

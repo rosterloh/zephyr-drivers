@@ -37,6 +37,28 @@ ZASSERT_MODULE(ACTUATOR);
  */
 #define DXL_GROUP_MAX_MEMBERS ((CONFIG_DYNAMIXEL_BUFFER_SIZE - 7 - 1 - 4 - 2) / (1 + 4))
 
+/* Polling waits for replies that the Dynamixel driver processes on the system
+ * workqueue, so on that queue it would block the work it waits for. One queue
+ * serves every motor, as requests on a bus take turns anyway.
+ */
+#define DXL_FEEDBACK_WQ_PRIO K_PRIO_PREEMPT(8)
+
+static K_THREAD_STACK_DEFINE(dxl_feedback_wq_stack, CONFIG_ACTUATOR_DXL_FEEDBACK_STACK_SIZE);
+static struct k_work_q dxl_feedback_wq;
+static atomic_t dxl_feedback_wq_started;
+
+static void dxl_feedback_wq_start_once(void)
+{
+	static const struct k_work_queue_config wq_cfg = {.name = "dxl_fb"};
+
+	if (atomic_test_and_set_bit(&dxl_feedback_wq_started, 0)) {
+		return;
+	}
+	k_work_queue_start(&dxl_feedback_wq, dxl_feedback_wq_stack,
+			   K_THREAD_STACK_SIZEOF(dxl_feedback_wq_stack), DXL_FEEDBACK_WQ_PRIO,
+			   &wq_cfg);
+}
+
 struct dxl_data {
 	struct actuator_common_data common;
 	struct actuator_cb_storage cb_storage;
@@ -44,6 +66,7 @@ struct dxl_data {
 	const struct device *self;
 	int iface;
 	struct k_work_delayable feedback_work; /* initialised in T20 */
+	atomic_t drop_poll;                    /* disabled or cleared since the poll began */
 };
 
 struct dxl_config {
@@ -150,7 +173,8 @@ static int dxl_actuator_enable(const struct device *dev)
 	if (err) {
 		return -EIO;
 	}
-	k_work_schedule(&d->feedback_work, K_MSEC(cfg->update_period_ms));
+	k_work_schedule_for_queue(&dxl_feedback_wq, &d->feedback_work,
+				  K_MSEC(cfg->update_period_ms));
 	return 0;
 }
 
@@ -159,6 +183,7 @@ static int dxl_actuator_disable(const struct device *dev)
 	const struct dxl_config *cfg = dev->config;
 	struct dxl_data *d = dev->data;
 
+	atomic_set(&d->drop_poll, 1);
 	(void)dxl_write_u8(d->iface, cfg->bus_id, TORQUE_ENABLE, 0);
 	k_work_cancel_delayable(&d->feedback_work);
 	return 0;
@@ -169,6 +194,7 @@ static int dxl_actuator_clear_fault(const struct device *dev)
 	const struct dxl_config *cfg = dev->config;
 	struct dxl_data *d = dev->data;
 
+	atomic_set(&d->drop_poll, 1);
 	/* Dynamixel hardware error status is read-only; cleared by reboot. */
 	return dxl_reboot(d->iface, cfg->bus_id) == 0 ? 0 : -EIO;
 }
@@ -378,12 +404,23 @@ static void dxl_feedback_work_handler(struct k_work *work)
 	const struct device *dev = d->self;
 	const struct dxl_config *cfg = dev->config;
 
+	/* Before the state check, or a disable in between would go unnoticed */
+	atomic_set(&d->drop_poll, 0);
+
+	/* Disabling cannot cancel a poll that is running, which then scheduled this */
+	if (d->common.state == ACTUATOR_STATE_DISABLED) {
+		return;
+	}
+
 	struct actuator_feedback fb;
-	if (dxl_actuator_read_feedback(dev, &fb) == 0) {
+	/* The state alone would miss a disable or clear that an enable followed */
+	if (dxl_actuator_read_feedback(dev, &fb) == 0 && !atomic_get(&d->drop_poll) &&
+	    d->common.state != ACTUATOR_STATE_DISABLED) {
 		actuator_report_feedback(dev, &fb);
 	}
 	if (d->common.state != ACTUATOR_STATE_DISABLED) {
-		k_work_schedule(&d->feedback_work, K_MSEC(cfg->update_period_ms));
+		k_work_schedule_for_queue(&dxl_feedback_wq, &d->feedback_work,
+					  K_MSEC(cfg->update_period_ms));
 	}
 }
 
@@ -404,6 +441,7 @@ static int dxl_actuator_init(const struct device *dev)
 	d->cb_storage.pool_n = DXL_CB_POOL;
 	atomic_set(&d->cb_storage.used, 0);
 	sys_slist_init(&d->cb_storage.list);
+	dxl_feedback_wq_start_once();
 	k_work_init_delayable(&d->feedback_work, dxl_feedback_work_handler);
 
 	if (cfg->profile_velocity >= 0) {
