@@ -146,6 +146,9 @@ void fake_servo_handle_packet(struct fake_servo *s, const uint8_t *pkt, size_t l
 		} else {
 			send_status(s, s->error_byte, NULL, 0);
 		}
+		if (s->on_read != NULL) {
+			s->on_read(addr);
+		}
 		break;
 	}
 	case INST_WRITE: {

@@ -66,6 +66,7 @@ struct dxl_data {
 	const struct device *self;
 	int iface;
 	struct k_work_delayable feedback_work; /* initialised in T20 */
+	atomic_t drop_poll;                    /* disabled or cleared since the poll began */
 };
 
 struct dxl_config {
@@ -182,6 +183,7 @@ static int dxl_actuator_disable(const struct device *dev)
 	const struct dxl_config *cfg = dev->config;
 	struct dxl_data *d = dev->data;
 
+	atomic_set(&d->drop_poll, 1);
 	(void)dxl_write_u8(d->iface, cfg->bus_id, TORQUE_ENABLE, 0);
 	k_work_cancel_delayable(&d->feedback_work);
 	return 0;
@@ -192,6 +194,7 @@ static int dxl_actuator_clear_fault(const struct device *dev)
 	const struct dxl_config *cfg = dev->config;
 	struct dxl_data *d = dev->data;
 
+	atomic_set(&d->drop_poll, 1);
 	/* Dynamixel hardware error status is read-only; cleared by reboot. */
 	return dxl_reboot(d->iface, cfg->bus_id) == 0 ? 0 : -EIO;
 }
@@ -401,13 +404,18 @@ static void dxl_feedback_work_handler(struct k_work *work)
 	const struct device *dev = d->self;
 	const struct dxl_config *cfg = dev->config;
 
+	/* Before the state check, or a disable in between would go unnoticed */
+	atomic_set(&d->drop_poll, 0);
+
 	/* Disabling cannot cancel a poll that is running, which then scheduled this */
 	if (d->common.state == ACTUATOR_STATE_DISABLED) {
 		return;
 	}
 
 	struct actuator_feedback fb;
-	if (dxl_actuator_read_feedback(dev, &fb) == 0) {
+	/* The state alone would miss a disable or clear that an enable followed */
+	if (dxl_actuator_read_feedback(dev, &fb) == 0 && !atomic_get(&d->drop_poll) &&
+	    d->common.state != ACTUATOR_STATE_DISABLED) {
 		actuator_report_feedback(dev, &fb);
 	}
 	if (d->common.state != ACTUATOR_STATE_DISABLED) {

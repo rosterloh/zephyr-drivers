@@ -161,3 +161,88 @@ ZTEST(dxl_actuator_sp, test_polling_notices_fault)
 
 	zassert_equal(state, ACTUATOR_STATE_FAULT);
 }
+
+static K_SEM_DEFINE(read_seen, 0, 1);
+static uint16_t awaited_addr;
+static int feedback_calls;
+
+static void on_read(uint16_t addr)
+{
+	if (addr == awaited_addr) {
+		k_sem_give(&read_seen);
+	}
+}
+
+static void count_feedback(const struct device *dev, const struct actuator_feedback *fb, void *ud)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(fb);
+	ARG_UNUSED(ud);
+	feedback_calls++;
+}
+
+/* Fault ALPHA, then return while a poll is still busy with its read of addr. The
+ * reply to that carries the alert, and the servo is healthy after it. This
+ * thread outranks the polling one, so the caller acts before the poll goes on.
+ */
+static void fault_and_catch_poll(uint16_t addr)
+{
+	struct fake_servo *s = fake_bus_get(&bus, 1);
+
+	zassert_ok(actuator_enable(ALPHA));
+	fake_bus_set_u8(&bus, 1, 70 /* HARDWARE_ERROR_STATUS */, DXL_OVERLOAD_ERR);
+	s->error_byte = DXL_ALERT;
+	k_msleep(150);
+
+	awaited_addr = addr;
+	k_sem_reset(&read_seen);
+	s->on_read = on_read;
+	(void)k_sem_take(&read_seen, K_MSEC(500));
+	s->on_read = NULL;
+	s->error_byte = 0;
+	fake_bus_set_u8(&bus, 1, 70 /* HARDWARE_ERROR_STATUS */, 0);
+}
+
+ZTEST(dxl_actuator_sp, test_clear_fault_drops_running_poll)
+{
+	struct actuator_feedback before, after;
+
+	zassert_ok(actuator_register_feedback_cb(ALPHA, count_feedback, NULL));
+	fault_and_catch_poll(70 /* HARDWARE_ERROR_STATUS, the last read */);
+	(void)actuator_get_feedback(ALPHA, &before);
+	int calls = feedback_calls;
+	int err = actuator_clear_fault(ALPHA);
+
+	k_msleep(50);
+	enum actuator_state state = actuator_get_state(ALPHA);
+
+	(void)actuator_get_feedback(ALPHA, &after);
+	/* The device is shared: clear before any check can end the test */
+	(void)actuator_clear_fault(ALPHA);
+	(void)actuator_disable(ALPHA);
+
+	zassert_ok(err);
+	zassert_true(calls > 0, "never polled");
+	zassert_equal(state, ACTUATOR_STATE_DISABLED);
+	zassert_equal(feedback_calls, calls, "callback after the clear");
+	zassert_equal(after.timestamp_us, before.timestamp_us, "sample cached after the clear");
+}
+
+/* The actuator is enabled again before the poll finishes its other reads */
+ZTEST(dxl_actuator_sp, test_enable_after_clear_ignores_old_alert)
+{
+	fault_and_catch_poll(132 /* PRESENT_POSITION, the first read */);
+	int clear_err = actuator_clear_fault(ALPHA);
+	int enable_err = actuator_enable(ALPHA);
+
+	k_msleep(50);
+	enum actuator_state state = actuator_get_state(ALPHA);
+
+	/* The device is shared: clear before any check can end the test */
+	(void)actuator_clear_fault(ALPHA);
+	(void)actuator_disable(ALPHA);
+
+	zassert_ok(clear_err);
+	zassert_ok(enable_err);
+	zassert_equal(state, ACTUATOR_STATE_READY);
+}
