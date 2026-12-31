@@ -199,6 +199,12 @@ static int dxl_actuator_set_setpoint(const struct device *dev, enum actuator_mod
 	}
 }
 
+/* A faulted servo raises DXL_ALERT in every reply, and its data is still good */
+static bool dxl_has_data(int err)
+{
+	return err == 0 || err == DXL_ALERT;
+}
+
 static int dxl_actuator_read_feedback(const struct device *dev, struct actuator_feedback *out)
 {
 	const struct dxl_config *cfg = dev->config;
@@ -210,7 +216,7 @@ static int dxl_actuator_read_feedback(const struct device *dev, struct actuator_
 	int e3 = dxl_read_u8(d->iface, cfg->bus_id, PRESENT_TEMPERATURE, &temp);
 	int e4 = dxl_read_u8(d->iface, cfg->bus_id, HARDWARE_ERROR_STATUS, &hw_err);
 
-	if (e1 || e2 || e3 || e4) {
+	if (!dxl_has_data(e1) || !dxl_has_data(e2) || !dxl_has_data(e3) || !dxl_has_data(e4)) {
 		return -EIO;
 	}
 
@@ -318,9 +324,11 @@ static int dxl_group_read_feedback(const struct device *const *devs, size_t n,
 	if (rc != 0 && rc != -EIO) {
 		return rc;
 	}
+	rc = 0;
 	for (size_t i = 0; i < n; i++) {
-		if (errs[i] != 0) {
+		if (!dxl_has_data(errs[i])) {
 			out[i] = (struct actuator_feedback){.valid_mask = 0};
+			rc = -EIO;
 			continue;
 		}
 		out[i] = (struct actuator_feedback){
@@ -387,7 +395,7 @@ static int dxl_actuator_init(const struct device *dev)
 #define DXL_CAPS(inst)                                                                             \
 	(ACTUATOR_CAP_POSITION | ACTUATOR_CAP_VELOCITY |                                           \
 	 ((DT_INST_PROP_OR(inst, torque_constant_mnm_per_a, 0) > 0) ? ACTUATOR_CAP_EFFORT : 0) |   \
-	 ACTUATOR_CAP_GROUP_NATIVE)
+	 ACTUATOR_CAP_FAULT_LATCHING | ACTUATOR_CAP_GROUP_NATIVE)
 
 #define DXL_DEFAULT_MODE(inst)                                                                     \
 	((DT_INST_ENUM_IDX_OR(inst, default_mode, 0) == 1)                                         \

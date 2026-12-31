@@ -208,6 +208,20 @@ int dxl_reboot(const int iface, const uint8_t id);
  * @retval >0 enum dxl_error from the device's status packet.
  * @retval <0 errno: -ETIMEDOUT, -EIO, -ENODEV, -EINVAL.
  */
+/**
+ * @brief Read a register of the function's width from one servo.
+ *
+ * @param iface Dynamixel interface index.
+ * @param id    Servo bus ID.
+ * @param item  Control register identifier (must match the typed width).
+ * @param out   Receives the value on 0 or DXL_ALERT, and is untouched otherwise.
+ *
+ * @retval 0         Success.
+ * @retval DXL_ALERT The servo has a hardware fault, which HARDWARE_ERROR_STATUS
+ *                   names. The value is valid. Every reply says so until a reboot.
+ * @retval >0        Any other device-error byte (see enum dxl_error).
+ * @retval <0        No usable reply, or invalid arguments.
+ */
 int dxl_read_u8(int iface, uint8_t id, enum dxl_control item, uint8_t *out);
 int dxl_read_u16(int iface, uint8_t id, enum dxl_control item, uint16_t *out);
 int dxl_read_u32(int iface, uint8_t id, enum dxl_control item, uint32_t *out);
@@ -250,15 +264,16 @@ int dxl_sync_write_u32(int iface, enum dxl_control item, const uint8_t ids[], co
  * @param iface Dynamixel interface index.
  * @param item  Control register identifier (must match the typed width).
  * @param ids   Array of N servo bus IDs.
- * @param vals  On per-slot success, receives that servo's value.
+ * @param vals  On per-slot success or DXL_ALERT, receives that servo's value.
  * @param errs  Optional. If non-NULL, receives per-slot result:
  *              0 = ok, >0 = device-error byte, <0 = transport error.
+ *              DXL_ALERT alone means a hardware fault, and vals[i] is valid.
  *              Pass NULL to opt out of per-slot detail; failed slots leave
  *              vals[i] untouched.
  * @param n     Number of servos (must be > 0).
  *
  * @retval 0       All servos succeeded.
- * @retval -EIO    At least one servo failed; check errs[] if non-NULL.
+ * @retval -EIO    At least one errs[] is not 0; check it if non-NULL.
  * @retval -EINVAL n=0, NULL ids/vals, or item width mismatch.
  * @retval -ENOSPC Computed packet exceeds CONFIG_DYNAMIXEL_BUFFER_SIZE.
  * @retval -ENODEV Interface not initialised.
@@ -297,13 +312,13 @@ struct dxl_bulk_write_entry {
  *
  * @param iface Dynamixel interface index.
  * @param req   Array of N {id, item} entries.
- * @param vals  On per-slot success, receives that entry's value as uint32_t.
+ * @param vals  On per-slot success or DXL_ALERT, receives that entry's value as uint32_t.
  *              All current control-table items fit in 32 bits.
  * @param errs  Optional. Same semantics as dxl_sync_read_*.
  * @param n     Number of entries (must be > 0).
  *
  * @retval 0       All entries succeeded.
- * @retval -EIO    At least one entry failed; check errs[] if non-NULL.
+ * @retval -EIO    At least one errs[] is not 0; check it if non-NULL.
  * @retval -EINVAL n=0, NULL pointers, or any req[i].item out of range.
  * @retval -ENOSPC Computed packet exceeds CONFIG_DYNAMIXEL_BUFFER_SIZE.
  * @retval -ENODEV Interface not initialised.

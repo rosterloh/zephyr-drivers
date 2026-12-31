@@ -80,3 +80,14 @@ ZTEST(dxl_actuator_grp, test_group_set_position_succeeds)
 	zassert_true(s0->last_tx_len > 0, "expected SYNC_WRITE bus traffic, got last_tx_len=%u",
 		     s0->last_tx_len);
 }
+
+ZTEST(dxl_actuator_grp, test_group_feedback_with_servo_fault)
+{
+	struct actuator_feedback fb[2] = {0};
+
+	fake_bus_get(&bus, 1)->error_byte = DXL_ALERT;
+
+	zassert_ok(actuator_group_read_feedback(&arm, fb));
+	zassert_equal(fb[0].valid_mask, ACTUATOR_FB_POSITION);
+	zassert_equal(fb[1].valid_mask, ACTUATOR_FB_POSITION);
+}

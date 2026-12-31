@@ -16,19 +16,22 @@ int dxl_parse_status_payload(const uint8_t *data, uint8_t width, uint32_t *out)
 
 	uint8_t dev_err = data[0];
 
-	if (dev_err != 0) {
+	/* The alert bit is in every reply until the device is rebooted, and says
+	 * nothing against this one. Any other error comes without data.
+	 */
+	if ((dev_err & ~DXL_ALERT) != 0) {
 		return (int)dev_err;
 	}
 	switch (width) {
 	case 1:
 		*out = data[1];
-		return 0;
+		return (int)dev_err;
 	case 2:
 		*out = sys_get_le16(&data[1]);
-		return 0;
+		return (int)dev_err;
 	case 4:
 		*out = sys_get_le32(&data[1]);
-		return 0;
+		return (int)dev_err;
 	default:
 		return -EINVAL;
 	}
@@ -128,7 +131,7 @@ int dxl_read_u8(int iface, uint8_t id, enum dxl_control item, uint8_t *out)
 {
 	uint32_t v = 0;
 	int rc = dxl_read_n(iface, id, item, 1, &v);
-	if (rc == 0) {
+	if (rc == 0 || rc == DXL_ALERT) {
 		*out = (uint8_t)v;
 	}
 	return rc;
@@ -138,7 +141,7 @@ int dxl_read_u16(int iface, uint8_t id, enum dxl_control item, uint16_t *out)
 {
 	uint32_t v = 0;
 	int rc = dxl_read_n(iface, id, item, 2, &v);
-	if (rc == 0) {
+	if (rc == 0 || rc == DXL_ALERT) {
 		*out = (uint16_t)v;
 	}
 	return rc;
