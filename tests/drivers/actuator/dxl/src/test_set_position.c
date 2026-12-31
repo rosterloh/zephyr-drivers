@@ -17,6 +17,7 @@
 #define FAKE_BUS_RXWAIT_TO_US 10000U
 
 #define ALPHA DEVICE_DT_GET(DT_NODELABEL(alpha))
+#define BETA  DEVICE_DT_GET(DT_NODELABEL(beta))
 
 static const struct device *uart_dev = DEVICE_DT_GET(DXL_UART_NODE);
 
@@ -245,4 +246,34 @@ ZTEST(dxl_actuator_sp, test_enable_after_clear_ignores_old_alert)
 	zassert_ok(clear_err);
 	zassert_ok(enable_err);
 	zassert_equal(state, ACTUATOR_STATE_READY);
+}
+
+/* An application that only knows the actuator API never calls dxl_init() */
+ZTEST(dxl_actuator_sp, test_enable_sets_up_bus)
+{
+	zassert_ok(dxl_disable(iface));
+
+	zassert_ok(actuator_enable(ALPHA));
+	zassert_equal(fake_servo_get_u8(fake_bus_get(&bus, 1), 64 /* TORQUE_ENABLE */), 1);
+	/* The second motor finds the bus set up */
+	zassert_ok(actuator_enable(BETA));
+	zassert_equal(fake_servo_get_u8(fake_bus_get(&bus, 2), 64 /* TORQUE_ENABLE */), 1);
+
+	zassert_ok(actuator_disable(ALPHA));
+	zassert_ok(actuator_disable(BETA));
+}
+
+/* The servo forgets it when it reboots, as it does to clear a fault */
+ZTEST(dxl_actuator_sp, test_enable_writes_profile_velocity)
+{
+	fake_bus_set_u32(&bus, 1, 112 /* PROFILE_VELOCITY */, 0);
+	fake_bus_set_u32(&bus, 2, 112 /* PROFILE_VELOCITY */, 77);
+
+	zassert_ok(actuator_enable(ALPHA));
+	zassert_ok(actuator_enable(BETA));
+	zassert_ok(actuator_disable(ALPHA));
+	zassert_ok(actuator_disable(BETA));
+
+	zassert_equal(fake_servo_get_u32(fake_bus_get(&bus, 1), 112), 120);
+	zassert_equal(fake_servo_get_u32(fake_bus_get(&bus, 2), 112), 77, "BETA sets none");
 }
