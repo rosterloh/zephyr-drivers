@@ -72,7 +72,7 @@ struct dxl_context *dxl_get_context(const uint8_t iface);
 int dxl_iface_get_by_ctx(const struct dxl_context *ctx);
 
 /**
- * @brief Send packet.
+ * @brief Send packet, dropping any reply to an earlier one.
  *
  * @param ctx        Dynamixel interface context
  *
@@ -107,6 +107,13 @@ void dxl_serial_rx_disable(struct dxl_context *ctx);
  * @param ctx        Dynamixel interface context
  */
 void dxl_serial_rx_enable(struct dxl_context *ctx);
+
+/**
+ * @brief Stop reception without processing what has arrived.
+ *
+ * @param ctx        Dynamixel interface context
+ */
+void dxl_serial_rx_abort(struct dxl_context *ctx);
 
 /**
  * @brief Assemble packet from serial line RX buffer
@@ -168,12 +175,13 @@ extern const struct dxl_model_info dxl_info_x330;
  * @param data   Pointer to the status packet's data area, where data[0] is
  *               the device-error byte and data[1..] is the value payload.
  * @param width  Register width in bytes. Must be 1, 2, or 4.
- * @param out    On success, receives the value as a uint32_t (LE-decoded).
+ * @param out    Receives the value as a uint32_t (LE-decoded), if there is one.
  *
  * @pre out must not be NULL.
  *
- * @retval 0       Device replied success and *out is valid.
- * @retval >0      Device-error byte (see enum dxl_error). *out untouched.
+ * @retval 0         Device replied success and *out is valid.
+ * @retval DXL_ALERT Device has a hardware fault. *out is valid all the same.
+ * @retval >0        Any other device-error byte (see enum dxl_error). *out untouched.
  * @retval -EINVAL Unsupported width.
  */
 int dxl_parse_status_payload(const uint8_t *data, uint8_t width, uint32_t *out);

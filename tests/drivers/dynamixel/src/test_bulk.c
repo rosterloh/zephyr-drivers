@@ -159,3 +159,23 @@ ZTEST(dynamixel_bulk, test_bulk_write_enospc_when_oversized)
 	zassert_equal(dxl_bulk_write(iface, req, 32), -ENOSPC,
 		      "oversized BULK_WRITE must return -ENOSPC");
 }
+
+ZTEST(dynamixel_bulk, test_bulk_read_alert_slot_keeps_data)
+{
+	const struct dxl_bulk_read_entry req[] = {
+		{.id = 1, .item = HARDWARE_ERROR_STATUS},
+		{.id = 2, .item = PRESENT_POSITION},
+	};
+	uint32_t vals[2] = {0};
+	int errs[2] = {-1, -1};
+
+	fake_bus_set_u8(&bus, 1, 70 /* HARDWARE_ERROR_STATUS */, DXL_OVERHEATING_ERR);
+	fake_bus_set_u32(&bus, 2, 132 /* PRESENT_POSITION */, 0x200);
+	fake_bus_get(&bus, 1)->error_byte = DXL_ALERT;
+
+	zassert_equal(dxl_bulk_read(iface, req, vals, errs, 2), -EIO);
+	zassert_equal(errs[0], DXL_ALERT);
+	zassert_equal(vals[0], DXL_OVERHEATING_ERR);
+	zassert_equal(errs[1], 0);
+	zassert_equal(vals[1], 0x200);
+}

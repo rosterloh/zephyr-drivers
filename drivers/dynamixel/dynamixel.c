@@ -104,6 +104,15 @@ static void dxl_rx_handler(struct k_work *item)
 
 int dxl_tx(struct dxl_context *ctx)
 {
+	struct k_work_sync sync;
+
+	/* A reply that came after its request timed out must not answer this one,
+	 * nor be processed while uart_buf holds the frame being sent.
+	 */
+	dxl_serial_rx_abort(ctx);
+	(void)k_work_cancel_sync(&ctx->handler_work, &sync);
+	k_sem_reset(&ctx->wait_sem);
+
 	return dxl_serial_tx(ctx);
 }
 

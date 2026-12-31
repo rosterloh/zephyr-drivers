@@ -114,7 +114,7 @@ static int sync_write_n(int iface, enum dxl_control item, uint8_t expected_width
 	 * runs to completion asynchronously after we release the mutex; the
 	 * caller does not need to wait.
 	 */
-	int rc = dxl_serial_tx(ctx);
+	int rc = dxl_tx(ctx);
 
 	k_mutex_unlock(&ctx->iface_lock);
 	return rc;
@@ -220,7 +220,7 @@ static int sync_read_n(int iface, enum dxl_control item, uint8_t expected_width,
 		if (err == 0) {
 			uint32_t v = 0;
 			slot_rc = dxl_parse_status_payload(ctx->rx_frame.data, width, &v);
-			if (slot_rc == 0) {
+			if (slot_rc == 0 || slot_rc == DXL_ALERT) {
 				unpack_to_typed(vals, i, width, v);
 			}
 		} else {
@@ -330,7 +330,7 @@ int dxl_bulk_read(int iface, const struct dxl_bulk_read_entry req[], uint32_t va
 		if (err == 0) {
 			uint32_t v = 0;
 			slot_rc = dxl_parse_status_payload(ctx->rx_frame.data, widths[i], &v);
-			if (slot_rc == 0) {
+			if (slot_rc == 0 || slot_rc == DXL_ALERT) {
 				vals[i] = v;
 			}
 		} else {
@@ -403,7 +403,7 @@ int dxl_bulk_write(int iface, const struct dxl_bulk_write_entry req[], size_t n)
 	ZASSERT(p == &ctx->tx_frame.data[total_params], "bulk write packed %d of %zu bytes",
 		(int)(p - ctx->tx_frame.data), total_params);
 
-	int rc = dxl_serial_tx(ctx);
+	int rc = dxl_tx(ctx);
 
 	k_mutex_unlock(&ctx->iface_lock);
 	return rc;

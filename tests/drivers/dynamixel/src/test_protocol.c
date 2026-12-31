@@ -252,3 +252,52 @@ ZTEST(dynamixel_protocol, test_read_unstuffs_status)
 	zassert_ok(dxl_read_u32(iface, 1, PRESENT_POSITION, &val), "read failed");
 	zassert_equal(val, STUFFED_VALUE, "stuffed status read back as 0x%08x", val);
 }
+
+ZTEST(dynamixel_protocol, test_late_reply_does_not_answer_next_request)
+{
+	uint32_t val = 0;
+
+	fake_servo_set_u32(&srv, 132 /* PRESENT_POSITION */, 111);
+	srv.drop_response = true;
+	zassert_equal(dxl_read_u32(iface, 1, PRESENT_POSITION, &val), -ETIMEDOUT);
+
+	/* The reply turns up after the driver has given up on it */
+	srv.drop_response = false;
+	fake_servo_handle_packet(&srv, srv.last_tx, srv.last_tx_len);
+	k_msleep(5);
+
+	fake_servo_set_u32(&srv, 132 /* PRESENT_POSITION */, 222);
+	zassert_ok(dxl_read_u32(iface, 1, PRESENT_POSITION, &val), "read failed");
+	zassert_equal(val, 222, "got the late reply's %u", val);
+}
+
+/* A servo sets the alert bit in every reply until it is rebooted, and the data
+ * is good. HARDWARE_ERROR_STATUS, which names the fault, can be read no other way.
+ */
+ZTEST(dynamixel_protocol, test_alert_keeps_data)
+{
+	uint8_t v8 = 0;
+	uint16_t v16 = 0;
+	uint32_t v32 = 0;
+
+	srv.error_byte = DXL_ALERT;
+	fake_servo_set_u8(&srv, 70 /* HARDWARE_ERROR_STATUS */, DXL_OVERLOAD_ERR);
+	fake_servo_set_u16(&srv, 100 /* GOAL_PWM */, 0xCAFE);
+	fake_servo_set_u32(&srv, 132 /* PRESENT_POSITION */, 0x12345678);
+
+	zassert_equal(dxl_read_u8(iface, 1, HARDWARE_ERROR_STATUS, &v8), DXL_ALERT);
+	zassert_equal(v8, DXL_OVERLOAD_ERR, "got 0x%02x", v8);
+	zassert_equal(dxl_read_u16(iface, 1, GOAL_PWM, &v16), DXL_ALERT);
+	zassert_equal(v16, 0xCAFE, "got 0x%04x", v16);
+	zassert_equal(dxl_read_u32(iface, 1, PRESENT_POSITION, &v32), DXL_ALERT);
+	zassert_equal(v32, 0x12345678, "got 0x%08x", v32);
+}
+
+ZTEST(dynamixel_protocol, test_refused_read_leaves_output)
+{
+	uint8_t val = 9;
+
+	srv.error_byte = DXL_ALERT | DXL_ERR_ACCESS;
+	zassert_equal(dxl_read_u8(iface, 1, TORQUE_ENABLE, &val), DXL_ALERT | DXL_ERR_ACCESS);
+	zassert_equal(val, 9, "written with no data to write");
+}

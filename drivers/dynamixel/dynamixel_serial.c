@@ -281,6 +281,12 @@ void dxl_serial_rx_enable(struct dxl_context *ctx)
 	dxl_serial_rx_on(ctx);
 }
 
+void dxl_serial_rx_abort(struct dxl_context *ctx)
+{
+	dxl_serial_rx_off(ctx);
+	k_timer_stop(&ctx->cfg->packet_timer);
+}
+
 int dxl_serial_rx(struct dxl_context *ctx)
 {
 	struct dxl_serial_config *cfg = ctx->cfg;

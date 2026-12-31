@@ -84,3 +84,42 @@ ZTEST(dxl_actuator_sp, test_disable_writes_torque_off)
 	/* disable issues a WRITE for TORQUE_ENABLE=0 */
 	zassert_true(s->last_tx_len > 0, "disable should write TORQUE_ENABLE=0 to the bus");
 }
+
+/* A faulted servo sets the alert bit in every reply */
+ZTEST(dxl_actuator_sp, test_feedback_reports_servo_fault)
+{
+	struct actuator_feedback fb = {0};
+
+	fake_bus_set_u8(&bus, 1, 70 /* HARDWARE_ERROR_STATUS */, DXL_OVERLOAD_ERR);
+	fake_bus_get(&bus, 1)->error_byte = DXL_ALERT;
+
+	zassert_ok(actuator_read_feedback(ALPHA, &fb));
+	zassert_equal(fb.fault_flags, ACTUATOR_FAULT_OVERLOAD);
+	zassert_true(fb.valid_mask & ACTUATOR_FB_POSITION);
+	zassert_equal(actuator_get_state(ALPHA), ACTUATOR_STATE_FAULT);
+
+	/* Only a reboot clears it in the servo */
+	fake_bus_get(&bus, 1)->error_byte = 0;
+	zassert_ok(actuator_clear_fault(ALPHA));
+	zassert_equal(fake_bus_get(&bus, 1)->last_instruction, 0x08 /* REBOOT */);
+	zassert_equal(actuator_get_state(ALPHA), ACTUATOR_STATE_DISABLED);
+}
+
+ZTEST(dxl_actuator_sp, test_feedback_reports_unmapped_fault)
+{
+	struct actuator_feedback fb = {0};
+
+	fake_bus_set_u8(&bus, 1, 70 /* HARDWARE_ERROR_STATUS */, BIT(3) /* motor encoder */);
+	fake_bus_get(&bus, 1)->error_byte = DXL_ALERT;
+
+	int err = actuator_read_feedback(ALPHA, &fb);
+	enum actuator_state state = actuator_get_state(ALPHA);
+
+	/* The device is shared: clear before any check can end the test */
+	fake_bus_get(&bus, 1)->error_byte = 0;
+	(void)actuator_clear_fault(ALPHA);
+
+	zassert_ok(err);
+	zassert_equal(fb.fault_flags, ACTUATOR_FAULT_DRIVER(0));
+	zassert_equal(state, ACTUATOR_STATE_FAULT);
+}

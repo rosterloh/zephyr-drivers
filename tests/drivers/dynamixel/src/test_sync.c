@@ -368,3 +368,20 @@ ZTEST(dynamixel_sync, test_sync_read_enospc_when_oversized)
 	zassert_equal(dxl_sync_read_u32(iface, PRESENT_POSITION, ids, vals, NULL, 256), -ENOSPC,
 		      "oversized SYNC_READ must return -ENOSPC");
 }
+
+ZTEST(dynamixel_sync, test_sync_read_alert_slot_keeps_data)
+{
+	const uint8_t ids[] = {1, 2};
+	uint32_t vals[2] = {0};
+	int errs[2] = {-1, -1};
+
+	fake_bus_set_u32(&bus, 1, 132 /* PRESENT_POSITION */, 0x100);
+	fake_bus_set_u32(&bus, 2, 132 /* PRESENT_POSITION */, 0x200);
+	fake_bus_get(&bus, 1)->error_byte = DXL_ALERT;
+
+	zassert_equal(dxl_sync_read_u32(iface, PRESENT_POSITION, ids, vals, errs, 2), -EIO);
+	zassert_equal(errs[0], DXL_ALERT);
+	zassert_equal(vals[0], 0x100);
+	zassert_equal(errs[1], 0);
+	zassert_equal(vals[1], 0x200);
+}
