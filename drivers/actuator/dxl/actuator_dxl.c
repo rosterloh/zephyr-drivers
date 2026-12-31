@@ -205,6 +205,29 @@ static bool dxl_has_data(int err)
 	return err == 0 || err == DXL_ALERT;
 }
 
+static uint32_t dxl_fault_flags(uint8_t hw_err, bool alert)
+{
+	uint32_t flags = 0;
+
+	if (hw_err & DXL_INPUT_VOLTAGE_ERR) {
+		flags |= ACTUATOR_FAULT_UNDERVOLTAGE;
+	}
+	if (hw_err & DXL_OVERHEATING_ERR) {
+		flags |= ACTUATOR_FAULT_OVERTEMP;
+	}
+	if (hw_err & DXL_ELECTRICAL_SHOCK_ERR) {
+		flags |= ACTUATOR_FAULT_DRIVER(0);
+	}
+	if (hw_err & DXL_OVERLOAD_ERR) {
+		flags |= ACTUATOR_FAULT_OVERLOAD;
+	}
+	/* Some models raise the alert for bits not mapped above */
+	if (alert && flags == 0) {
+		flags = ACTUATOR_FAULT_DRIVER(0);
+	}
+	return flags;
+}
+
 static int dxl_actuator_read_feedback(const struct device *dev, struct actuator_feedback *out)
 {
 	const struct dxl_config *cfg = dev->config;
@@ -220,26 +243,16 @@ static int dxl_actuator_read_feedback(const struct device *dev, struct actuator_
 		return -EIO;
 	}
 
+	bool alert = e1 == DXL_ALERT || e2 == DXL_ALERT || e3 == DXL_ALERT || e4 == DXL_ALERT;
+
 	*out = (struct actuator_feedback){
 		.valid_mask = ACTUATOR_FB_POSITION | ACTUATOR_FB_VELOCITY | ACTUATOR_FB_TEMPERATURE,
 		.position = pos_ticks_to_rad(cfg, pos),
 		.velocity = ((int32_t)vel) / DXL_VEL_TICKS_PER_RAD_S,
 		.temperature = (float)temp,
-		.fault_flags = 0,
+		.fault_flags = dxl_fault_flags(hw_err, alert),
 		.timestamp_us = (uint64_t)k_uptime_get() * 1000,
 	};
-	if (hw_err & DXL_INPUT_VOLTAGE_ERR) {
-		out->fault_flags |= ACTUATOR_FAULT_UNDERVOLTAGE;
-	}
-	if (hw_err & DXL_OVERHEATING_ERR) {
-		out->fault_flags |= ACTUATOR_FAULT_OVERTEMP;
-	}
-	if (hw_err & DXL_ELECTRICAL_SHOCK_ERR) {
-		out->fault_flags |= ACTUATOR_FAULT_DRIVER(0);
-	}
-	if (hw_err & DXL_OVERLOAD_ERR) {
-		out->fault_flags |= ACTUATOR_FAULT_OVERLOAD;
-	}
 	return 0;
 }
 
@@ -336,6 +349,14 @@ static int dxl_group_read_feedback(const struct device *const *devs, size_t n,
 			.position = pos_ticks_to_rad(devs[i]->config, positions[i]),
 			.timestamp_us = (uint64_t)k_uptime_get() * 1000,
 		};
+		if (errs[i] == DXL_ALERT) {
+			uint8_t hw_err = 0;
+
+			/* Stays 0 if the read fails, which gives the generic flag */
+			(void)dxl_read_u8(d0->iface, ids[i], HARDWARE_ERROR_STATUS, &hw_err);
+			out[i].fault_flags = dxl_fault_flags(hw_err, true);
+			actuator_report_feedback(devs[i], &out[i]);
+		}
 	}
 	return rc;
 }
