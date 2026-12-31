@@ -30,4 +30,12 @@
 		capabilities = <0x121>; /* POSITION | FAULT_LATCHING | NEEDS_REFERENCE */
 		status = "okay";
 	};
+
+	fake_latch: actuator4 {
+		compatible = "rosterloh,actuator-fake";
+		label = "fake_latch";
+		default-mode = "position";
+		capabilities = <0x21>; /* POSITION | FAULT_LATCHING */
+		status = "okay";
+	};
 };

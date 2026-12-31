@@ -69,7 +69,6 @@ int actuator_group_disable(const struct actuator_group *grp)
 
 int actuator_group_clear_fault(const struct actuator_group *grp)
 {
-	grp->data->latched = false;
 	int rc = 0;
 	for (size_t i = 0; i < grp->n; i++) {
 		int err = actuator_clear_fault(grp->devs[i]);
@@ -77,6 +76,8 @@ int actuator_group_clear_fault(const struct actuator_group *grp)
 			rc = err;
 		}
 	}
+	/* Last, as a member can report its fault again while another is cleared */
+	grp->data->latched = false;
 	return rc;
 }
 

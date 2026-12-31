@@ -9,15 +9,17 @@
 #include <zephyr/actuator/actuator.h>
 #include <zephyr/actuator/actuator_group.h>
 
-#define FAKE0     DEVICE_DT_GET(DT_NODELABEL(fake0))
-#define FAKE1     DEVICE_DT_GET(DT_NODELABEL(fake1))
-#define FAKE_NODM DEVICE_DT_GET(DT_NODELABEL(fake_nodm))
-#define FAKE_REF  DEVICE_DT_GET(DT_NODELABEL(fake_ref))
+#define FAKE0      DEVICE_DT_GET(DT_NODELABEL(fake0))
+#define FAKE1      DEVICE_DT_GET(DT_NODELABEL(fake1))
+#define FAKE_NODM  DEVICE_DT_GET(DT_NODELABEL(fake_nodm))
+#define FAKE_REF   DEVICE_DT_GET(DT_NODELABEL(fake_ref))
+#define FAKE_LATCH DEVICE_DT_GET(DT_NODELABEL(fake_latch))
 
 ACTUATOR_GROUP_DEFINE(arm, FAKE0, FAKE1);
 /* Its own group: an ESTOP policy latches the group for good. */
 ACTUATOR_GROUP_DEFINE(stop_pair, FAKE1, FAKE_NODM);
 ACTUATOR_GROUP_DEFINE(ref_grp, FAKE_REF);
+ACTUATOR_GROUP_DEFINE(latching, FAKE_REF, FAKE_LATCH);
 
 extern void fake_force_fault(const struct device *dev);
 extern int fake_stop_calls(const struct device *dev);
@@ -25,6 +27,7 @@ extern void fake_set_reference_rc(const struct device *dev, int rc);
 extern bool fake_is_energised(const struct device *dev);
 extern void fake_stop_during_enable(const struct device *dev);
 extern void fake_stop_during_setpoint(const struct device *dev);
+extern void fake_fault_during_clear(const struct device *dev, const struct device *peer);
 extern int fake_group_set_calls(const struct device *dev);
 
 static void before_each(void *data)
@@ -32,7 +35,7 @@ static void before_each(void *data)
 	ARG_UNUSED(data);
 	/* Ensure each test starts from a known DISABLED state. A stop survives
 	 * a disable, and its clear may reveal a fault, so clear it first. */
-	const struct device *const devs[] = {FAKE0, FAKE1, FAKE_NODM, FAKE_REF};
+	const struct device *const devs[] = {FAKE0, FAKE1, FAKE_NODM, FAKE_REF, FAKE_LATCH};
 
 	for (size_t i = 0; i < ARRAY_SIZE(devs); i++) {
 		(void)actuator_clear_stop(devs[i]);
@@ -506,6 +509,26 @@ ZTEST(actuator_subsys, test_stop_latch_defers_group_policy_io)
 	zassert_ok(actuator_stop(FAKE0));
 	zassert_equal(actuator_get_state(FAKE1), ACTUATOR_STATE_DISABLED);
 	zassert_false(fake_is_energised(FAKE1));
+}
+
+ZTEST(actuator_subsys, test_group_clear_fault_unlatches_despite_late_fault)
+{
+	zassert_ok(actuator_group_set_fault_policy(&latching, ACTUATOR_GROUP_POLICY_ESTOP));
+	zassert_ok(actuator_group_enable(&latching));
+	fake_force_fault(FAKE_REF);
+	zassert_equal(actuator_group_enable(&latching), -EPERM);
+
+	/* The second member reports a fault while the first is being cleared */
+	fake_fault_during_clear(FAKE_REF, FAKE_LATCH);
+	int clear_err = actuator_group_clear_fault(&latching);
+	int enable_err = actuator_group_enable(&latching);
+
+	/* FAKE_REF is in another test's group too */
+	(void)actuator_group_set_fault_policy(&latching, ACTUATOR_GROUP_POLICY_ISOLATE);
+	(void)actuator_group_disable(&latching);
+
+	zassert_ok(clear_err);
+	zassert_ok(enable_err, "group still latched");
 }
 
 #ifdef CONFIG_USERSPACE

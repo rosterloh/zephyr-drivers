@@ -24,6 +24,7 @@ struct fake_data {
 	bool energised;
 	bool stop_during_enable;   /* a concurrent stop lands while enable is in flight */
 	bool stop_during_setpoint; /* likewise, while a setpoint write is in flight */
+	const struct device *fault_during_clear; /* faults while this one's clear is in flight */
 	int group_set_calls;
 };
 
@@ -93,7 +94,13 @@ static int fake_reference(const struct device *const *devs, size_t n)
 
 static int fake_clear_fault(const struct device *dev)
 {
-	ARG_UNUSED(dev);
+	struct fake_data *d = dev->data;
+	const struct device *peer = d->fault_during_clear;
+
+	if (peer != NULL) {
+		d->fault_during_clear = NULL;
+		actuator_report_state(peer, ACTUATOR_SM_EVT_FAULT, ACTUATOR_FAULT_DRIVER(0));
+	}
 	return 0;
 }
 
@@ -217,6 +224,13 @@ void fake_stop_during_setpoint(const struct device *dev)
 	struct fake_data *d = dev->data;
 
 	d->stop_during_setpoint = true;
+}
+
+void fake_fault_during_clear(const struct device *dev, const struct device *peer)
+{
+	struct fake_data *d = dev->data;
+
+	d->fault_during_clear = peer;
 }
 
 int fake_group_set_calls(const struct device *dev)
