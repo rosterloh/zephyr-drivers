@@ -72,6 +72,7 @@ struct dxl_data {
 struct dxl_config {
 	struct actuator_cb_offsets cb_offsets; /* must be first */
 	const char *parent_name;
+	uint32_t baud;
 	uint8_t bus_id;
 	uint32_t caps;
 	uint32_t update_period_ms;
@@ -143,6 +144,32 @@ static int32_t nm_to_current_ticks(const struct dxl_config *cfg, float nm)
 
 /* Driver ops */
 
+/* Time to send a request and receive its reply, 64 bytes of 11 bits between
+ * them, and 5 ms for the servo to answer and the driver to see the reply end.
+ */
+#define DXL_RX_TIMEOUT_US(baud) (64U * 11U * USEC_PER_SEC / (baud) + 5000U)
+
+static K_MUTEX_DEFINE(dxl_setup_lock);
+
+/* Set up the bus, unless the application or another motor on it has */
+static int dxl_setup_bus(const struct device *dev)
+{
+	const struct dxl_config *cfg = dev->config;
+	const struct dxl_data *d = dev->data;
+	const struct dxl_iface_param param = {
+		.rx_timeout = DXL_RX_TIMEOUT_US(cfg->baud),
+		.serial = {.baud = cfg->baud, .parity = UART_CFG_PARITY_NONE},
+	};
+	int err = 0;
+
+	k_mutex_lock(&dxl_setup_lock, K_FOREVER);
+	if (!dxl_is_init(d->iface)) {
+		err = dxl_init(d->iface, param);
+	}
+	k_mutex_unlock(&dxl_setup_lock);
+	return err;
+}
+
 static int dxl_actuator_enable(const struct device *dev)
 {
 	const struct dxl_config *cfg = dev->config;
@@ -166,9 +193,19 @@ static int dxl_actuator_enable(const struct device *dev)
 		break;
 	}
 
-	int err = dxl_write_u8(d->iface, cfg->bus_id, TORQUE_ENABLE, 0);
+	int err = dxl_setup_bus(dev);
 
+	if (err) {
+		return err;
+	}
+
+	err = dxl_write_u8(d->iface, cfg->bus_id, TORQUE_ENABLE, 0);
 	err |= dxl_write_u8(d->iface, cfg->bus_id, OPERATING_MODE, mode_val);
+	/* After the mode, a change of which resets it. So does a reboot. */
+	if (cfg->profile_velocity >= 0) {
+		err |= dxl_write_u32(d->iface, cfg->bus_id, PROFILE_VELOCITY,
+				     (uint32_t)cfg->profile_velocity);
+	}
 	err |= dxl_write_u8(d->iface, cfg->bus_id, TORQUE_ENABLE, 1);
 	if (err) {
 		return -EIO;
@@ -443,11 +480,6 @@ static int dxl_actuator_init(const struct device *dev)
 	sys_slist_init(&d->cb_storage.list);
 	dxl_feedback_wq_start_once();
 	k_work_init_delayable(&d->feedback_work, dxl_feedback_work_handler);
-
-	if (cfg->profile_velocity >= 0) {
-		(void)dxl_write_u32(d->iface, cfg->bus_id, PROFILE_VELOCITY,
-				    (uint32_t)cfg->profile_velocity);
-	}
 	return 0;
 }
 
@@ -475,6 +507,7 @@ static int dxl_actuator_init(const struct device *dev)
 				.storage_offset = offsetof(struct dxl_data, cb_storage),           \
 			},                                                                         \
 		.parent_name = DEVICE_DT_NAME(DT_INST_PARENT(inst)),                               \
+		.baud = DT_PROP(DT_PARENT(DT_INST_PARENT(inst)), current_speed),                   \
 		.bus_id = DT_INST_REG_ADDR(inst),                                                  \
 		.caps = DXL_CAPS(inst),                                                            \
 		.update_period_ms = DT_INST_PROP(inst, update_period_ms),                          \

@@ -23,6 +23,7 @@
 				compatible = "rosterloh,actuator-dxl";
 				reg = <1>;
 				label = "ALPHA";
+				profile-velocity = <120>;
 			};
 
 			beta: motor@2 {

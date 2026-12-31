@@ -238,6 +238,12 @@ init_error:
 	return rc;
 }
 
+bool dxl_is_init(int iface)
+{
+	return iface >= 0 && iface < ARRAY_SIZE(dxl_ctx_tbl) &&
+	       atomic_test_bit(&dxl_ctx_tbl[iface].state, DXL_STATE_CONFIGURED);
+}
+
 int dxl_disable(int iface)
 {
 	struct dxl_context *ctx;

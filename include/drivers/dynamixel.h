@@ -8,6 +8,7 @@
 #ifndef ZEPHYR_INCLUDE_DYNAMIXEL_H_
 #define ZEPHYR_INCLUDE_DYNAMIXEL_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <zephyr/drivers/uart.h>
 
@@ -387,6 +388,14 @@ struct dxl_iface_param {
  * @retval           0 If the function was successful
  */
 int dxl_init(const int iface, struct dxl_iface_param param);
+
+/**
+ * @brief Whether an interface is set up, by dxl_init() or by actuator_enable()
+ *        on one of its actuators.
+ *
+ * @param iface      Dynamixel interface index
+ */
+bool dxl_is_init(int iface);
 
 /**
  * @brief Disable Dynamixel Interface
