@@ -123,3 +123,41 @@ ZTEST(dxl_actuator_sp, test_feedback_reports_unmapped_fault)
 	zassert_equal(fb.fault_flags, ACTUATOR_FAULT_DRIVER(0));
 	zassert_equal(state, ACTUATOR_STATE_FAULT);
 }
+
+ZTEST(dxl_actuator_sp, test_polls_while_enabled)
+{
+	struct actuator_feedback fb = {0};
+	struct fake_servo *s = fake_bus_get(&bus, 1);
+
+	fake_bus_set_u8(&bus, 1, 146 /* PRESENT_TEMPERATURE */, 31);
+	zassert_ok(actuator_enable(ALPHA));
+	k_msleep(150); /* Time for the first poll only, the default period being 100 ms */
+
+	zassert_ok(actuator_get_feedback(ALPHA, &fb));
+	zassert_true(fb.valid_mask & ACTUATOR_FB_TEMPERATURE, "never polled");
+	zassert_equal((int)fb.temperature, 31);
+
+	zassert_ok(actuator_disable(ALPHA));
+	k_msleep(50);
+	s->last_tx_len = 0;
+	k_msleep(250);
+	zassert_equal(s->last_tx_len, 0, "polled while disabled");
+}
+
+ZTEST(dxl_actuator_sp, test_polling_notices_fault)
+{
+	enum actuator_state state;
+
+	zassert_ok(actuator_enable(ALPHA));
+	fake_bus_set_u8(&bus, 1, 70 /* HARDWARE_ERROR_STATUS */, DXL_OVERLOAD_ERR);
+	fake_bus_get(&bus, 1)->error_byte = DXL_ALERT;
+	k_msleep(250);
+	state = actuator_get_state(ALPHA);
+
+	/* The device is shared: clear before any check can end the test */
+	fake_bus_get(&bus, 1)->error_byte = 0;
+	(void)actuator_clear_fault(ALPHA);
+	(void)actuator_disable(ALPHA);
+
+	zassert_equal(state, ACTUATOR_STATE_FAULT);
+}

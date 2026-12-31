@@ -38,6 +38,10 @@ struct dxl_context {
 	struct k_mutex iface_lock;
 	/* Wait for response semaphore */
 	struct k_sem wait_sem;
+	/* Available when no frame is being sent. Broadcast writes return while
+	 * theirs is, and it shares uart_buf with everything else.
+	 */
+	struct k_sem tx_idle;
 	/* Handler work item */
 	struct k_work handler_work;
 	/* Received packet */

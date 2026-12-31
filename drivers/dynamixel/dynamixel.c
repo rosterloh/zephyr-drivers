@@ -10,6 +10,9 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(dynamixel, CONFIG_DYNAMIXEL_LOG_LEVEL);
 
+/* The longest frame, 256 bytes, takes 0.27 s at the slowest rate, 9600 baud */
+#define DXL_TX_TIMEOUT K_MSEC(500)
+
 #define DXL_DEFINE_GPIO_CFG(inst, prop)                                                            \
 	static struct gpio_dt_spec prop##_cfg_##inst = {                                           \
 		.port = DEVICE_DT_GET(DT_INST_PHANDLE(inst, prop)),                                \
@@ -105,6 +108,11 @@ static void dxl_rx_handler(struct k_work *item)
 int dxl_tx(struct dxl_context *ctx)
 {
 	struct k_work_sync sync;
+	int rc;
+
+	if (k_sem_take(&ctx->tx_idle, DXL_TX_TIMEOUT) != 0) {
+		LOG_WRN("Previous frame never finished sending");
+	}
 
 	/* A reply that came after its request timed out must not answer this one,
 	 * nor be processed while uart_buf holds the frame being sent.
@@ -113,7 +121,11 @@ int dxl_tx(struct dxl_context *ctx)
 	(void)k_work_cancel_sync(&ctx->handler_work, &sync);
 	k_sem_reset(&ctx->wait_sem);
 
-	return dxl_serial_tx(ctx);
+	rc = dxl_serial_tx(ctx);
+	if (rc != 0) {
+		k_sem_give(&ctx->tx_idle);
+	}
+	return rc;
 }
 
 int dxl_tx_wait_rx(struct dxl_context *ctx)
@@ -191,6 +203,7 @@ static struct dxl_context *dxl_init_iface(const uint8_t iface)
 
 	k_mutex_init(&ctx->iface_lock);
 	k_sem_init(&ctx->wait_sem, 0, 1);
+	k_sem_init(&ctx->tx_idle, 1, 1);
 	k_work_init(&ctx->handler_work, dxl_rx_handler);
 
 	return ctx;

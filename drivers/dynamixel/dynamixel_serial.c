@@ -210,6 +210,7 @@ static void cb_handler_tx(struct dxl_context *ctx)
 		cfg->uart_buf_ptr = &cfg->uart_buf[0];
 		dxl_serial_tx_off(ctx);
 		dxl_serial_rx_on(ctx);
+		k_sem_give(&ctx->tx_idle);
 	}
 }
 

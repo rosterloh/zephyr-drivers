@@ -385,3 +385,22 @@ ZTEST(dynamixel_sync, test_sync_read_alert_slot_keeps_data)
 	zassert_equal(errs[1], 0);
 	zassert_equal(vals[1], 0x200);
 }
+
+/* The write is still going out when it returns, and must not be cut short */
+ZTEST(dynamixel_sync, test_request_right_after_sync_write)
+{
+	const uint8_t ids[] = {1, 2, 3, 4};
+	const uint32_t vals[] = {0x100, 0x200, 0x300, 0x400};
+	uint32_t position = 0;
+
+	fake_bus_set_u32(&bus, 1, 132 /* PRESENT_POSITION */, 0x55);
+
+	zassert_ok(dxl_sync_write_u32(iface, GOAL_POSITION, ids, vals, ARRAY_SIZE(ids)));
+	zassert_ok(dxl_read_u32(iface, 1, PRESENT_POSITION, &position));
+	zassert_equal(position, 0x55);
+
+	for (size_t i = 0; i < ARRAY_SIZE(ids); i++) {
+		zassert_equal(fake_servo_get_u32(fake_bus_get(&bus, ids[i]), 116), vals[i], "id %u",
+			      ids[i]);
+	}
+}
